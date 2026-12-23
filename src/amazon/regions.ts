@@ -144,10 +144,16 @@ export function getRegionByCode(code: string): Region | undefined {
 }
 
 /**
- * Get region by domain.
+ * Get region by domain (matches apex, www., and business. subdomains).
  */
 export function getRegionByDomain(domain: string): Region | undefined {
-  return AMAZON_REGIONS.find((r) => r.domain === domain || `www.${r.domain}` === domain);
+  const normalized = domain?.trim().toLowerCase();
+  return AMAZON_REGIONS.find(
+    (r) =>
+      r.domain === normalized ||
+      `www.${r.domain}` === normalized ||
+      `business.${r.domain}` === normalized,
+  );
 }
 
 /**

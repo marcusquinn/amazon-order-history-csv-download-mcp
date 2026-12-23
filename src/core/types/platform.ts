@@ -23,6 +23,7 @@ export interface AuthStatus {
   username?: string;
   region: string;
   message?: string;
+  isBusiness?: boolean;
 }
 
 /**

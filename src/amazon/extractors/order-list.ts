@@ -13,9 +13,27 @@ import {
 } from "../../core/utils/date";
 import { getTextByXPaths } from "../../core/utils/extraction";
 import { getRegionByCode } from "../regions";
+import { resolveAmazonUrl, waitForOrderCardsChange } from "../business";
+
+/**
+ * Selectors indicating that consumer or Amazon Business order cards have rendered.
+ */
+export const ORDER_CARD_READY_SELECTOR =
+  '[data-component="orderCard"], .order-card, .js-order-card, [class*="order-card"], .a-box-group.order, #ordersContainer .order, #yourOrderInfoSection .order, .yohtmlc-order-id';
+
+/**
+ * Options for navigating to the next page of orders.
+ */
+export interface GoToNextPageOptions {
+  /** Order IDs currently rendered on the page (used to confirm SPA hash transitions). */
+  previousOrderIds?: string[];
+  /** Direct Amazon Business hash-routed fallback URL for the next page. */
+  businessNextUrl?: string;
+}
 
 // Bounded timeout for per-card order ID locator queries (avoids 30s Playwright default stalls)
 const ORDER_ID_LOCATOR_TIMEOUT_MS = 500;
+const CARD_LINK_LOCATOR_TIMEOUT_MS = 300;
 const NEXT_PAGE_CLICK_TIMEOUT_MS = 5000;
 const NEXT_PAGE_LOAD_TIMEOUT_MS = 10000;
 
@@ -64,6 +82,10 @@ async function findOrderCards(
     ".order-card",
     "#orderCard",
     ".a-box-group.order",
+    "#ordersContainer .order",
+    "#yourOrderInfoSection .order",
+    "#ordersContainer .a-box-group",
+    "#yourOrderInfoSection .a-box-group",
     ".order-info",
     ".a-box.order-info",
     '[class*="order-card"]',
@@ -733,6 +755,30 @@ async function extractOrderStatus(
 }
 
 /**
+ * Extract an allowed Amazon link matching `selector` from an order card.
+ */
+async function extractCardLink(
+  card: import("playwright").Locator,
+  selector: string,
+  pageUrl: string,
+  domain: string,
+): Promise<string | undefined> {
+  const link = card.locator(selector).first();
+  if ((await link.count().catch(() => 0)) === 0) {
+    return undefined;
+  }
+
+  const href = await link
+    .getAttribute("href", { timeout: CARD_LINK_LOCATOR_TIMEOUT_MS })
+    .catch(() => null);
+  if (!href) {
+    return undefined;
+  }
+
+  return resolveAmazonUrl(href, pageUrl, domain);
+}
+
+/**
  * Extract all order headers from the current page.
  */
 export async function extractOrderHeaders(
@@ -743,6 +789,7 @@ export async function extractOrderHeaders(
   const regionConfig = getRegionByCode(region);
   const domain = regionConfig?.domain || "amazon.com";
   const currency = regionConfig?.currency || "USD";
+  const currentPageUrl = page.url();
 
   debug(`[extractOrderHeaders] Finding order cards...`);
   const orderCards = await findOrderCards(page);
@@ -801,16 +848,13 @@ export async function extractOrderHeaders(
       const date = extractOrderDate(text);
       const total = extractOrderTotal(text, currency);
 
-      // Build detail URL directly from order ID (much faster than querying DOM)
-      const detailUrl = `https://www.${domain}/gp/your-account/order-details?orderID=${id}`;
-
       // Extract recipient from text (quick fallback)
       const recipientMatch = text.match(
         /(?:Ship to|SHIP TO|Dispatch to|DISPATCH TO)\s*\n?\s*([^\n]+)/i,
       );
       const recipient = recipientMatch ? recipientMatch[1].trim() : undefined;
 
-      // Extract enhanced data from data-component elements
+      // Extract enhanced data and card-level links in parallel
       const [
         status,
         shippingAddress,
@@ -818,6 +862,8 @@ export async function extractOrderHeaders(
         chargeSummary,
         itemCount,
         subscribeAndSave,
+        cardDetailUrl,
+        cardInvoiceUrl,
       ] = await Promise.all([
         extractOrderStatus(card, text),
         extractShippingAddress(card),
@@ -825,7 +871,23 @@ export async function extractOrderHeaders(
         extractChargeSummary(card, currency),
         extractItemCount(card),
         extractSubscribeAndSave(card, text),
+        extractCardLink(
+          card,
+          'a[href*="order-details"], a[href*="order-summary"]',
+          currentPageUrl,
+          domain,
+        ),
+        extractCardLink(
+          card,
+          'a[href*="print.html"], a[href*="/invoice"]',
+          currentPageUrl,
+          domain,
+        ),
       ]);
+
+      const detailUrl =
+        cardDetailUrl ||
+        `https://www.${domain}/gp/your-account/order-details?orderID=${id}`;
 
       headers.push({
         id,
@@ -833,6 +895,7 @@ export async function extractOrderHeaders(
         date,
         total,
         detailUrl,
+        invoiceUrl: cardInvoiceUrl,
         recipient: shippingAddress?.line1 || recipient,
         status,
         platform: "amazon",
@@ -888,7 +951,9 @@ export async function extractOrderList(
  */
 export async function hasNextPage(page: Page): Promise<boolean> {
   try {
-    const nextButton = page.locator(".a-pagination .a-last:not(.a-disabled)");
+    const nextButton = page.locator(
+      ".a-pagination .a-last:not(.a-disabled) a, .a-pagination .a-last:not(.a-disabled) button, .a-pagination .a-last:not(.a-disabled)",
+    );
     const count = await nextButton.count();
     debug(`[hasNextPage] Found ${count} next buttons`);
     return count > 0;
@@ -900,37 +965,90 @@ export async function hasNextPage(page: Page): Promise<boolean> {
 
 /**
  * Navigate to the next page of orders.
+ * Supports both full-page reloads (consumer) and hash-routed SPA updates (Amazon Business).
  */
-export async function goToNextPage(page: Page): Promise<boolean> {
+export async function goToNextPage(
+  page: Page,
+  options?: GoToNextPageOptions,
+): Promise<boolean> {
+  const previousOrderIds = options?.previousOrderIds ?? [];
+  const businessNextUrl = options?.businessNextUrl;
+
   try {
-    const nextButton = page
-      .locator(".a-pagination .a-last:not(.a-disabled) a")
+    const nextControl = page
+      .locator(
+        ".a-pagination .a-last:not(.a-disabled) a, .a-pagination .a-last:not(.a-disabled) button",
+      )
       .first();
-    if ((await nextButton.count()) > 0) {
+    const fallbackControl = page
+      .locator(".a-pagination .a-last:not(.a-disabled)")
+      .first();
+    const clickTarget =
+      (await nextControl.count()) > 0 ? nextControl : fallbackControl;
+
+    if ((await clickTarget.count()) > 0) {
       const previousUrl = page.url();
-      await nextButton.click({ timeout: NEXT_PAGE_CLICK_TIMEOUT_MS });
-      await page.waitForLoadState("domcontentloaded", {
-        timeout: NEXT_PAGE_LOAD_TIMEOUT_MS,
-      });
-      // Wait for order cards to appear instead of fixed delay
+      await clickTarget.click({ timeout: NEXT_PAGE_CLICK_TIMEOUT_MS });
+      await page
+        .waitForLoadState("domcontentloaded", {
+          timeout: NEXT_PAGE_LOAD_TIMEOUT_MS,
+        })
+        .catch(() => {});
+
+      if (previousOrderIds.length > 0) {
+        const cardsChanged = await waitForOrderCardsChange(
+          page,
+          previousOrderIds,
+          NEXT_PAGE_LOAD_TIMEOUT_MS,
+        );
+        if (cardsChanged) {
+          return true;
+        }
+      }
+
       const cardsReady = await page
-        .waitForSelector(
-          '[data-component="orderCard"], .order-card, .js-order-card, [class*="order-card"]',
-          {
-            timeout: 5000,
-          },
-        )
+        .waitForSelector(ORDER_CARD_READY_SELECTOR, {
+          timeout: 5000,
+        })
         .then(() => true)
         .catch(() => false);
       const currentUrl = page.url();
-      if (currentUrl === previousUrl && !cardsReady) {
+      if (currentUrl !== previousUrl && cardsReady && previousOrderIds.length === 0) {
+        return true;
+      }
+      if (currentUrl === previousUrl && !cardsReady && !businessNextUrl) {
         debug(
           `[goToNextPage] Pagination did not advance: URL unchanged (${currentUrl}) and no order cards appeared`,
         );
         return false;
       }
-      return true;
+      if (!businessNextUrl) {
+        return cardsReady || currentUrl !== previousUrl;
+      }
     }
+
+    // Amazon Business SPA fallback: navigate directly via hash pagination URL
+    if (businessNextUrl) {
+      debug(
+        `[goToNextPage] Falling back to Amazon Business hash pagination: ${businessNextUrl}`,
+      );
+      await page.goto(businessNextUrl, {
+        waitUntil: "domcontentloaded",
+        timeout: NEXT_PAGE_LOAD_TIMEOUT_MS,
+      });
+      if (previousOrderIds.length > 0) {
+        return await waitForOrderCardsChange(
+          page,
+          previousOrderIds,
+          NEXT_PAGE_LOAD_TIMEOUT_MS,
+        );
+      }
+      return await page
+        .waitForSelector(ORDER_CARD_READY_SELECTOR, { timeout: 5000 })
+        .then(() => true)
+        .catch(() => false);
+    }
+
     return false;
   } catch (error) {
     debug(`[goToNextPage] Error: ${error}`);

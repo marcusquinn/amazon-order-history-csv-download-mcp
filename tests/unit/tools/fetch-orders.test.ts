@@ -436,4 +436,68 @@ describe("fetchOrders date range orchestration", () => {
       "Excluded 1 order with missing or invalid dates from the bounded result.",
     ]);
   });
+
+  it("switches to Amazon Business hash-routed order URLs across multiple years when Business is detected", async (): Promise<void> => {
+    checkAuthStatus.mockResolvedValue({
+      authenticated: true,
+      region: "us",
+      isBusiness: true,
+      message: "Authenticated (Amazon Business)",
+    });
+
+    mockedExtractOrderHeaders
+      .mockResolvedValueOnce([order("111-2026001-0000001", new Date(2026, 0, 5))])
+      .mockResolvedValueOnce([order("111-2025001-0000001", new Date(2025, 11, 20))]);
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      startDate: "2025-12-01",
+      endDate: "2026-01-31",
+    });
+
+    const visitedUrls = jest
+      .mocked(page.goto)
+      .mock.calls.map(([url]) => String(url));
+    expect(visitedUrls).toEqual([
+      "https://www.amazon.com/your-orders/orders?year=2026",
+      "https://www.amazon.com/gp/css/order-history?ref_=abn_yadd_ad_your_orders#time/2026/pagination/1/",
+      "https://www.amazon.com/gp/css/order-history?ref_=abn_yadd_ad_your_orders#time/2025/pagination/1/",
+    ]);
+    expect(result.orders.map(({ id }) => id)).toEqual([
+      "111-2026001-0000001",
+      "111-2025001-0000001",
+    ]);
+    expect(result.errors).toEqual([]);
+  });
+
+  it("passes previous order IDs and hash fallback URL to goToNextPage on Business accounts", async (): Promise<void> => {
+    checkAuthStatus.mockResolvedValue({
+      authenticated: true,
+      region: "us",
+      isBusiness: true,
+      message: "Authenticated (Amazon Business)",
+    });
+    mockedExtractOrderHeaders
+      .mockResolvedValueOnce([order("111-2026001-0000001", new Date(2026, 2, 10))])
+      .mockResolvedValueOnce([order("111-2026002-0000002", new Date(2026, 2, 1))]);
+    mockedHasNextPage
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      year: 2026,
+    });
+
+    expect(mockedGoToNextPage).toHaveBeenCalledWith(page, {
+      previousOrderIds: ["111-2026001-0000001"],
+      businessNextUrl:
+        "https://www.amazon.com/gp/css/order-history?ref_=abn_yadd_ad_your_orders#time/2026/pagination/2/",
+    });
+    expect(result.orders.map(({ id }) => id)).toEqual([
+      "111-2026001-0000001",
+      "111-2026002-0000002",
+    ]);
+    expect(result.errors).toEqual([]);
+  });
 });

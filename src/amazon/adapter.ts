@@ -18,6 +18,11 @@ import { parseMoney } from "../core/types/money";
 import { parseDate } from "../core/utils/date";
 import { getTextByXPaths, getElementsByXPath } from "../core/utils/extraction";
 import { AMAZON_REGIONS, getRegionByCode } from "./regions";
+import {
+  detectBusinessAccount,
+  getBusinessOrderListUrl,
+  isSignInUrl,
+} from "./business";
 import { extractItems } from "./extractors/items";
 import { extractShipments } from "./extractors/shipments";
 import { extractTransactions } from "./extractors/transactions";
@@ -52,10 +57,19 @@ export class AmazonPlugin extends BasePlatformPlugin {
         // Wait for page content instead of fixed delay
         await page
           .waitForSelector(
-            ".order-card, #signInSubmit, #ap_email, .a-box-group",
+            ".order-card, .yohtmlc-order-id, .abnav-accountfor, #timeFilterDropdown, #signInSubmit, #ap_email, .a-box-group",
             { timeout: 2000 },
           )
           .catch(() => {});
+      }
+
+      // Check for sign-in URLs first so Business sign-in pages never false-positive
+      if (isSignInUrl(page.url())) {
+        return {
+          authenticated: false,
+          region,
+          message: "Not logged in - sign in required",
+        };
       }
 
       // Check for sign-in page indicators (multiple patterns)
@@ -79,11 +93,16 @@ export class AmazonPlugin extends BasePlatformPlugin {
         }
       }
 
+      const isBusiness = await detectBusinessAccount(page);
+
       // If we're on any Amazon page that's NOT a sign-in page, we're probably logged in
-      // Check for common logged-in indicators
+      // Check for common logged-in indicators (consumer and Amazon Business)
       const loggedInIndicators = [
         "#nav-link-accountList",
         "#nav-orders",
+        ".abnav-accountfor",
+        "select#timeFilterDropdown",
+        'select[name="selectedB2BGroupKey"]',
         ".nav-line-1",
         "#nav-al-container",
       ];
@@ -96,6 +115,7 @@ export class AmazonPlugin extends BasePlatformPlugin {
             page,
             [
               '//span[@id="nav-link-accountList-nav-line-1"]',
+              '//*[@class="abnav-accountfor"]',
               '//span[contains(@class, "nav-line-1")]',
             ],
             "",
@@ -105,7 +125,10 @@ export class AmazonPlugin extends BasePlatformPlugin {
             authenticated: true,
             username: username || undefined,
             region,
-            message: "Authenticated",
+            isBusiness,
+            message: isBusiness
+              ? "Authenticated (Amazon Business)"
+              : "Authenticated",
           };
         }
       }
@@ -115,18 +138,25 @@ export class AmazonPlugin extends BasePlatformPlugin {
       if (
         pageContent.includes("your-orders") ||
         pageContent.includes("order-card") ||
-        pageContent.includes("orderCard")
+        pageContent.includes("orderCard") ||
+        pageContent.includes("yohtmlc-order-id") ||
+        pageContent.includes("ordersContainer") ||
+        pageContent.includes("yourOrderInfoSection")
       ) {
         return {
           authenticated: true,
           region,
-          message: "Authenticated (detected order content)",
+          isBusiness,
+          message: isBusiness
+            ? "Authenticated (Amazon Business order content)"
+            : "Authenticated (detected order content)",
         };
       }
 
       return {
         authenticated: false,
         region,
+        isBusiness,
         message: "Unable to determine authentication status",
       };
     } catch (error) {
@@ -171,6 +201,17 @@ export class AmazonPlugin extends BasePlatformPlugin {
     queryParams.set("language", language);
 
     return `${baseUrl}?${queryParams.toString()}`;
+  }
+
+  /**
+   * Get Amazon Business hash-routed order list URL for a year and 1-based page.
+   */
+  getBusinessOrderListUrl(
+    region: string,
+    year: number,
+    pageNumber = 1,
+  ): string {
+    return getBusinessOrderListUrl(region, year, pageNumber);
   }
 
   /**

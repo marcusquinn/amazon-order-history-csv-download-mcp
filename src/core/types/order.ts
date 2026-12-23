@@ -100,6 +100,7 @@ export interface OrderHeader {
   date: Date | null;
   total: Money;
   detailUrl: string;
+  invoiceUrl?: string;
   recipient?: string;
   status?: OrderStatus;
   platform: string;
