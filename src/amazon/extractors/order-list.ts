@@ -7,7 +7,10 @@ import { Page } from "playwright";
 import { appendFileSync } from "fs";
 import { OrderHeader, OrderStatus } from "../../core/types/order";
 import { parseMoney } from "../../core/types/money";
-import { parseDate } from "../../core/utils/date";
+import {
+  dateToIsoString,
+  extractLocalizedOrderDate,
+} from "../../core/utils/date";
 import { getTextByXPaths } from "../../core/utils/extraction";
 import { getRegionByCode } from "../regions";
 
@@ -159,52 +162,10 @@ async function extractOrderId(
 /**
  * Extract order date from an order card element.
  * Uses pre-fetched text content to avoid multiple slow calls.
- * Supports both US format (Month DD, YYYY) and UK format (DD Month YYYY).
+ * Supports localized date formats and labels across Amazon regions.
  */
-async function extractOrderDate(allText: string): Promise<Date | null> {
-  // Month names pattern (for matching)
-  const monthsPattern =
-    "January|February|March|April|May|June|July|August|September|October|November|December";
-
-  // Pattern 1: US format after "Order placed" - "October 14, 2024"
-  const usAfterPlaced = allText.match(
-    new RegExp(
-      `(?:Order placed|ORDER PLACED)\\s*\\n?\\s*((${monthsPattern})\\s+\\d{1,2},?\\s+\\d{4})`,
-      "i",
-    ),
-  );
-  if (usAfterPlaced) {
-    return parseDate(usAfterPlaced[1]);
-  }
-
-  // Pattern 2: UK format after "Order placed" - "14 October 2024"
-  const ukAfterPlaced = allText.match(
-    new RegExp(
-      `(?:Order placed|ORDER PLACED)\\s*\\n?\\s*(\\d{1,2}\\s+(${monthsPattern})\\s+\\d{4})`,
-      "i",
-    ),
-  );
-  if (ukAfterPlaced) {
-    return parseDate(ukAfterPlaced[1]);
-  }
-
-  // Pattern 3: UK format anywhere - "14 November 2024"
-  const ukAnywhere = allText.match(
-    new RegExp(`(\\d{1,2}\\s+(${monthsPattern})\\s+\\d{4})`, "i"),
-  );
-  if (ukAnywhere) {
-    return parseDate(ukAnywhere[1]);
-  }
-
-  // Pattern 4: US format anywhere - "November 14, 2024"
-  const usAnywhere = allText.match(
-    new RegExp(`((${monthsPattern})\\s+\\d{1,2},?\\s+\\d{4})`, "i"),
-  );
-  if (usAnywhere) {
-    return parseDate(usAnywhere[1]);
-  }
-
-  return null;
+export function extractOrderDate(allText: string): Date | null {
+  return extractLocalizedOrderDate(allText);
 }
 
 /**
@@ -501,10 +462,25 @@ async function extractPaymentMethod(
  * Counts the number of items displayed on the card using container-based strategies.
  * Avoids counting "Buy it again" buttons or duplicate links.
  */
-async function extractItemCount(
+export async function extractItemCount(
   card: import("playwright").Locator,
-): Promise<number> {
+): Promise<number | undefined> {
   try {
+    // Grid cards use product cells rather than the standard item containers.
+    // Count product lines, not quantity badges or duplicate image/title links.
+    const gridProducts = card.locator(
+      '.yo-enhanced-grid-cell .product-grid-image a[href*="/dp/"]',
+    );
+    const gridCount = await gridProducts.count();
+    if (gridCount > 0) {
+      const text = await card.innerText({ timeout: 1000 }).catch(() => "");
+      const hiddenCount = [...text.matchAll(/\band\s+(\d+)\s+more\b/gi)].reduce(
+        (sum, match) => sum + Number(match[1]),
+        0,
+      );
+      return gridCount + hiddenCount;
+    }
+
     // Strategy 1: data-component="purchasedItems" (modern layout 2024+)
     // This is the most reliable - each purchasedItems component = 1 item
     const purchasedItems = card.locator('[data-component="purchasedItems"]');
@@ -555,10 +531,10 @@ async function extractItemCount(
     }
 
     debug(`[extractItemCount] No items found with any strategy`);
-    return 0;
+    return undefined;
   } catch (e) {
     debug(`[extractItemCount] Error: ${e}`);
-    return 0;
+    return undefined;
   }
 }
 
@@ -822,7 +798,7 @@ export async function extractOrderHeaders(
         continue;
       }
 
-      const date = await extractOrderDate(text);
+      const date = extractOrderDate(text);
       const total = extractOrderTotal(text, currency);
 
       // Build detail URL directly from order ID (much faster than querying DOM)
@@ -883,7 +859,7 @@ export async function extractOrderHeaders(
         .filter(Boolean)
         .join(", ");
       debug(
-        `[extractOrderHeaders] Added order ${id}: ${date?.toISOString()?.split("T")[0]} - ${total.formatted} [${status.label}]${extras ? " (" + extras + ")" : ""}`,
+        `[extractOrderHeaders] Added order ${id}: ${dateToIsoString(date)} - ${total.formatted} [${status.label}]${extras ? ` (${extras})` : ""}`,
       );
     } catch (error) {
       debug(
@@ -938,9 +914,12 @@ export async function goToNextPage(page: Page): Promise<boolean> {
       });
       // Wait for order cards to appear instead of fixed delay
       const cardsReady = await page
-        .waitForSelector('.order-card, [class*="order-card"], .a-box-group', {
-          timeout: 3000,
-        })
+        .waitForSelector(
+          '[data-component="orderCard"], .order-card, .js-order-card, [class*="order-card"]',
+          {
+            timeout: 5000,
+          },
+        )
         .then(() => true)
         .catch(() => false);
       const currentUrl = page.url();

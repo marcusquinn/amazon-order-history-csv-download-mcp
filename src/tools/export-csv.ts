@@ -6,6 +6,7 @@ import { writeFile } from "fs/promises";
 import { homedir } from "os";
 import { join } from "path";
 import { toCSVWithColumns } from "../core/utils/csv";
+import { dateToIsoString } from "../core/utils/date";
 import { Item } from "../core/types/item";
 import { Shipment } from "../core/types/shipment";
 import { Transaction } from "../core/types/transaction";
@@ -173,7 +174,7 @@ export function generateExportFilename(
     endDate?: string;
   },
 ): string {
-  const today = new Date().toISOString().split("T")[0];
+  const today = dateToIsoString(new Date());
 
   let datePart: string;
 

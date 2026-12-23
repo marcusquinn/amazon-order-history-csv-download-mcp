@@ -21,6 +21,7 @@ import packageMetadata from "../package.json";
 
 import { AmazonPlugin } from "./amazon/adapter";
 import { getRegionByCode, getRegionCodes } from "./amazon/regions";
+import { dateToIsoString, parseDate } from "./core/utils/date";
 import {
   fetchOrders,
   exportOrdersCSV,
@@ -33,6 +34,7 @@ import {
   GiftCardTransactionCSVData,
   downloadAmazonInvoice,
   isValidAmazonOrderId,
+  resolveItemCount,
 } from "./tools";
 import { extractTransactionsFromPage } from "./amazon/extractors/transactions-page";
 import {
@@ -643,7 +645,7 @@ function formatGiftCardDataForExport(
     region: giftCardData.region,
     transactionCount: giftCardData.transactions.length,
     transactions: giftCardData.transactions.map((t) => ({
-      date: t.date.toISOString(),
+      date: dateToIsoString(t.date),
       description: t.description,
       amount: {
         amount: t.amount.amount,
@@ -829,11 +831,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                   totalOrders: result.totalFound,
                   orders: result.orders.map((o) => ({
                     id: o.id,
-                    date: o.date?.toISOString(),
+                    date: o.date ? dateToIsoString(o.date) : undefined,
                     total: o.total,
                     status: o.status?.label || "Unknown",
                     // Use itemCount from order header (extracted from list page) or fall back to items array length
-                    itemCount: o.itemCount ?? o.items?.length ?? 0,
+                    itemCount: resolveItemCount(o),
                     shipmentCount: o.shipments?.length || 0,
                     // Enhanced order header data from list page
                     subtotal: o.subtotal,
@@ -931,7 +933,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                   order: order
                     ? {
                         id: order.id,
-                        date: order.date?.toISOString(),
+                        date: order.date ? dateToIsoString(order.date) : undefined,
                         total: order.total,
                         shipping: order.shipping,
                         tax: order.tax,
@@ -960,7 +962,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                     itemCount: s.items?.length || 0,
                   })),
                   transactions: result.transactions.map((t) => ({
-                    date: t.date.toISOString(),
+                    date: dateToIsoString(t.date),
                     amount: t.amount,
                     vendor: t.vendor,
                     cardInfo: t.cardInfo,
@@ -1313,8 +1315,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           currentPage,
           region,
           {
-            startDate: startDate ? new Date(startDate) : undefined,
-            endDate: endDate ? new Date(endDate) : undefined,
+            startDate: startDate ? (parseDate(startDate) ?? undefined) : undefined,
+            endDate: endDate ? (parseDate(endDate) ?? undefined) : undefined,
             maxScrolls,
             onProgress: async (message, count) => {
               await sendProgress(progressToken, count, 0, message);
@@ -1337,7 +1339,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                   },
                   transactionCount: transactions.length,
                   transactions: transactions.map((t) => ({
-                    date: t.date.toISOString(),
+                    date: dateToIsoString(t.date),
                     orderIds: t.orderIds,
                     amount: t.amount,
                     cardInfo: t.cardInfo,
@@ -1383,7 +1385,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                   lastUpdated: giftCardData.balance.lastUpdated.toISOString(),
                   transactionCount: giftCardData.transactions.length,
                   transactions: giftCardData.transactions.map((t) => ({
-                    date: t.date.toISOString(),
+                    date: dateToIsoString(t.date),
                     description: t.description,
                     amount: t.amount,
                     closingBalance: t.closingBalance,
@@ -1421,7 +1423,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const csvData = formatGiftCardDataForCSV(giftCardData);
 
         // Generate output path
-        const today = new Date().toISOString().split("T")[0];
+        const today = dateToIsoString(new Date());
         const finalPath = getOutputPath(outputPath, "gift-cards", region, {
           endDate: today,
         });

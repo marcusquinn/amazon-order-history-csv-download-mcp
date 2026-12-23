@@ -18,6 +18,7 @@ import {
 } from "../amazon/extractors";
 import { extractFromInvoice } from "../amazon/extractors/invoice";
 import { getRegionByCode } from "../amazon/regions";
+import { selectFallbackItems } from "./item-reconciliation";
 
 /**
  * Safety upper bound on order-list pagination per year (~2,000 orders/year at 10/page)
@@ -136,6 +137,13 @@ function dateValue(date: Date): number {
   return (
     date.getFullYear() * 10000 + (date.getMonth() + 1) * 100 + date.getDate()
   );
+}
+
+const ORDER_CARD_READY_SELECTOR =
+  '[data-component="orderCard"], .order-card, .js-order-card, [class*="order-card"]';
+
+function hasValidDate(header: OrderHeader): boolean {
+  return Boolean(header.date && !Number.isNaN(header.date.getTime()));
 }
 
 function appendInvalidDateSummary(
@@ -477,8 +485,8 @@ export async function fetchOrders(
         timeout: 60000,
       });
       await page
-        .waitForSelector('.order-card, [class*="order-card"], .a-box-group', {
-          timeout: 3000,
+        .waitForSelector(ORDER_CARD_READY_SELECTOR, {
+          timeout: 5000,
         })
         .catch(() => {});
       console.error(`[fetch-orders] Page loaded, URL: ${page.url()}`);
@@ -509,7 +517,22 @@ export async function fetchOrders(
           0,
         );
 
-        const pageHeaders = await extractOrderHeaders(page, region);
+        let pageHeaders = await extractOrderHeaders(page, region);
+        // On a cold post-login load, order cards can briefly render without
+        // hydrated date text; retry once before excluding all cards on the page.
+        if (
+          isDateBounded &&
+          pageHeaders.length > 0 &&
+          pageHeaders.every((header) => !hasValidDate(header))
+        ) {
+          await page
+            .waitForSelector(ORDER_CARD_READY_SELECTOR, { timeout: 2000 })
+            .catch(() => {});
+          const retriedHeaders = await extractOrderHeaders(page, region);
+          if (retriedHeaders.some((header) => hasValidDate(header))) {
+            pageHeaders = retriedHeaders;
+          }
+        }
         const currentPageUrl = page.url();
         console.error(
           `[fetch-orders] Found ${pageHeaders.length} orders on ${requestedYear} page ${pageNum} (URL: ${currentPageUrl})`,
@@ -734,14 +757,8 @@ export async function fetchOrders(
               const expectedItemCount = order.itemCount || 0;
               const invoiceItemCount = invoiceData.items?.length || 0;
 
-              if (
-                invoiceData.items &&
-                invoiceItemCount > 0 &&
-                (expectedItemCount === 0 ||
-                  invoiceItemCount >= expectedItemCount)
-              ) {
-                // Invoice has items and count looks correct - use invoice data
-                const items = invoiceData.items.map((ii) => ({
+              const invoiceItems: Item[] = (invoiceData.items ?? []).map(
+                (ii) => ({
                   id: ii.asin || ii.name.slice(0, 50),
                   asin: ii.asin,
                   name: ii.name,
@@ -759,12 +776,21 @@ export async function fetchOrders(
                   seller: ii.seller ? { name: ii.seller } : undefined,
                   subscriptionFrequency: ii.subscriptionFrequency,
                   platformData: { source: "invoice" },
-                }));
+                }),
+              );
+
+              if (
+                invoiceData.items &&
+                invoiceItemCount > 0 &&
+                (expectedItemCount === 0 ||
+                  invoiceItemCount >= expectedItemCount)
+              ) {
+                // Invoice has items and count looks correct - use invoice data
                 console.error(
-                  `[fetch-orders] Found ${items.length} items from invoice (expected ${expectedItemCount})`,
+                  `[fetch-orders] Found ${invoiceItems.length} items from invoice (expected ${expectedItemCount})`,
                 );
-                result.items.push(...items);
-                order.items = items;
+                result.items.push(...invoiceItems);
+                order.items = invoiceItems;
               } else {
                 // Fallback to detail page if:
                 // - Invoice extraction found no items, OR
@@ -772,23 +798,39 @@ export async function fetchOrders(
                 console.error(
                   `[fetch-orders] Invoice has ${invoiceItemCount} items but expected ${expectedItemCount}, falling back to detail page`,
                 );
-                await page.goto(order.detailUrl, {
-                  waitUntil: "domcontentloaded",
-                  timeout: 15000,
-                });
-                await page
-                  .waitForSelector('.a-box, [data-component="orderDetails"]', {
-                    timeout: 1000,
-                  })
-                  .catch(() => {});
-                const items = await plugin
-                  .extractItems(page, enrichedHeader)
-                  .catch(() => []);
+                let items: Item[] = [];
+                try {
+                  await page.goto(order.detailUrl, {
+                    waitUntil: "domcontentloaded",
+                    timeout: 15000,
+                  });
+                  await page
+                    .waitForSelector(
+                      '.a-box, [data-component="orderDetails"]',
+                      {
+                        timeout: 1000,
+                      },
+                    )
+                    .catch(() => {});
+                  items = await plugin.extractItems(page, enrichedHeader);
+                } catch (error) {
+                  result.errors.push(
+                    `Order ${order.id}: detail fallback failed: ${error}`,
+                  );
+                }
                 console.error(
                   `[fetch-orders] Found ${items.length} items from detail page`,
                 );
-                result.items.push(...items);
-                order.items = items;
+                // A fallback must not discard invoice rows when a layout is
+                // unsupported or the summary count is only an estimate.
+                const selectedItems = selectFallbackItems(items, invoiceItems);
+                result.items.push(...selectedItems);
+                order.items = selectedItems;
+                if (selectedItems.length < expectedItemCount) {
+                  result.errors.push(
+                    `Order ${order.id}: extracted ${selectedItems.length} product lines; summary reports ${expectedItemCount}. Retained available items; verify receipt completeness.`,
+                  );
+                }
               }
             }
 

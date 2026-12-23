@@ -78,7 +78,7 @@ const MONTH_NAMES: Record<string, Record<string, number>> = {
     décembre: 12,
     // Abbreviations (AZAD patterns)
     jan: 1,
-    fév: 1,
+    fév: 2,
     fev: 2,
     avr: 4,
     juil: 7,
@@ -237,7 +237,7 @@ export const DATE_FORMATS = [
  * Parse a month name to its number (1-12).
  */
 function parseMonthName(monthStr: string): number | null {
-  const normalized = monthStr.toLowerCase().trim().replace(".", "");
+  const normalized = monthStr.toLowerCase().trim().replace(/\.+$/, "");
 
   for (const lang of Object.values(MONTH_NAMES)) {
     if (lang[normalized] !== undefined) {
@@ -246,6 +246,56 @@ function parseMonthName(monthStr: string): number | null {
   }
 
   return null;
+}
+
+const ORDER_PLACED_LABELS = [
+  "order placed",
+  "bestellung aufgegeben",
+  "commande effectuée",
+  "commande passée",
+  "pedido realizado",
+  "ordine effettuato",
+  "bestelling geplaatst",
+  "注文日",
+];
+
+const DATE_CANDIDATE_PATTERNS: RegExp[] = [
+  /\d{4}年\d{1,2}月\d{1,2}日/gu,
+  /\d{1,2}\s+de\s+[\p{L}.]+\s+de\s+\d{4}/giu,
+  /\d{1,2}\.?\s+[\p{L}.]+\s+\d{4}/giu,
+  /[\p{L}.]+\s+\d{1,2},?\s+\d{4}/giu,
+  /\d{4}-\d{2}-\d{2}/g,
+];
+
+function findFirstParsedDate(slice: string): Date | null {
+  for (const pattern of DATE_CANDIDATE_PATTERNS) {
+    for (const match of slice.matchAll(pattern)) {
+      const parsed = parseDate(match[0]);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+/**
+ * Extract an order date from localized card/page text.
+ * Prioritizes dates appearing immediately after localized "Order placed" labels,
+ * then falls back to localized full date expressions anywhere in the text.
+ */
+export function extractLocalizedOrderDate(text: string): Date | null {
+  if (!text) return null;
+
+  const lower = text.toLowerCase();
+  for (const label of ORDER_PLACED_LABELS) {
+    const idx = lower.indexOf(label);
+    if (idx !== -1) {
+      const afterLabel = text.slice(idx + label.length, idx + label.length + 64);
+      const parsed = findFirstParsedDate(afterLabel);
+      if (parsed) return parsed;
+    }
+  }
+
+  return findFirstParsedDate(text);
 }
 
 /**
@@ -262,8 +312,8 @@ export function normalizeDateString(dateStr: string): string | null {
     return cleaned;
   }
 
-  // US format: October 14, 2024 or Oct 14, 2024
-  const usMatch = cleaned.match(/^(\w+)\s+(\d{1,2}),?\s+(\d{4})$/);
+  // US format: October 14, 2024 or Oct. 14, 2024
+  const usMatch = cleaned.match(/^([\p{L}.]+)\s+(\d{1,2}),?\s+(\d{4})$/u);
   if (usMatch) {
     const month = parseMonthName(usMatch[1]);
     if (month) {
@@ -273,8 +323,8 @@ export function normalizeDateString(dateStr: string): string | null {
     }
   }
 
-  // European format: 14 October 2024 or 14. Oktober 2024
-  const euMatch = cleaned.match(/^(\d{1,2})\.?\s+(\w+)\s+(\d{4})$/);
+  // European format: 14 October 2024, 14. Oktober 2024, 14. März 2026, 14 février 2026
+  const euMatch = cleaned.match(/^(\d{1,2})\.?\s+([\p{L}.]+)\s+(\d{4})$/u);
   if (euMatch) {
     const month = parseMonthName(euMatch[2]);
     if (month) {
@@ -285,7 +335,9 @@ export function normalizeDateString(dateStr: string): string | null {
   }
 
   // Spanish format: 14 de octubre de 2024
-  const esMatch = cleaned.match(/^(\d{1,2})\s+de\s+(\w+)\s+de\s+(\d{4})$/i);
+  const esMatch = cleaned.match(
+    /^(\d{1,2})\s+de\s+([\p{L}.]+)\s+de\s+(\d{4})$/iu,
+  );
   if (esMatch) {
     const month = parseMonthName(esMatch[2]);
     if (month) {

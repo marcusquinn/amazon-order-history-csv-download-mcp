@@ -1,5 +1,6 @@
 import type { Page } from "playwright";
 import type { AmazonPlugin } from "../../../src/amazon/adapter";
+import { extractFromInvoice } from "../../../src/amazon/extractors/invoice";
 import {
   extractOrderDetails,
   extractOrderHeaders,
@@ -12,6 +13,10 @@ import {
   fetchOrders,
   MAX_ORDER_LIST_PAGES,
 } from "../../../src/tools/fetch-orders";
+
+jest.mock("../../../src/amazon/extractors/invoice", () => ({
+  extractFromInvoice: jest.fn(),
+}));
 
 jest.mock("../../../src/amazon/extractors", () => ({
   extractOrderDetails: jest.fn(),
@@ -331,5 +336,104 @@ describe("fetchOrders date range orchestration", () => {
       "page-3-a",
     ]);
     expect(result.errors).toEqual([]);
+  });
+
+  it.each(["empty", "throws", "navigation fails", "shorter", "complete"])(
+    "retains invoice rows when the detail fallback is %s",
+    async (scenario): Promise<void> => {
+      const header = {
+        ...order("123-1234567-1234567", new Date(2025, 0, 1)),
+        itemCount: 3,
+      };
+      mockedExtractOrderHeaders.mockResolvedValue([header]);
+      const invoiceItems = ["Product A", "Product B"].map((name) => ({
+        name,
+        quantity: 1,
+        unitPrice: header.total,
+      }));
+      jest
+        .mocked(extractFromInvoice)
+        .mockResolvedValue({ orderId: header.id, items: invoiceItems });
+      const detailItems =
+        scenario === "complete"
+          ? ["Detail A", "Detail B", "Detail C"].map((name) => ({ name }))
+          : scenario === "shorter"
+            ? [{ name: "Detail A" }]
+            : [];
+      const extractItems =
+        scenario === "throws"
+          ? jest.fn().mockRejectedValue(new Error("Unsupported layout"))
+          : jest.fn().mockResolvedValue(detailItems);
+      Object.assign(plugin, { extractItems });
+      if (scenario === "navigation fails") {
+        jest.mocked(page.goto).mockImplementation(async (url) => {
+          if (String(url) === header.detailUrl)
+            throw new Error("Navigation failed");
+          currentUrl = String(url);
+          return null;
+        });
+      }
+      const result = await fetchOrders(page, plugin, {
+        region: "us",
+        year: 2025,
+        includeItems: true,
+        useInvoice: true,
+      });
+      expect(result.items.map((item) => item.name)).toEqual(
+        scenario === "complete"
+          ? ["Detail A", "Detail B", "Detail C", "Product A", "Product B"]
+          : ["Product A", "Product B"],
+      );
+      expect(result.orders[0].items).toEqual(result.items);
+      if (scenario === "throws" || scenario === "navigation fails")
+        expect(result.errors.join(" ")).toContain("detail fallback failed");
+      if (scenario === "empty" || scenario === "shorter")
+        expect(result.errors.join(" ")).not.toContain("detail fallback failed");
+      if (scenario === "complete") expect(result.errors).toEqual([]);
+      else
+        expect(result.errors.join(" ")).toContain(
+          "verify receipt completeness",
+        );
+    },
+  );
+
+  it("retries once when a bounded post-login page initially renders all cards without dates", async (): Promise<void> => {
+    mockedExtractOrderHeaders
+      .mockResolvedValueOnce([
+        order("recent-1", null),
+        order("recent-2", null),
+      ])
+      .mockResolvedValueOnce([
+        order("recent-1", new Date(2026, 9, 31)),
+        order("recent-2", new Date(2026, 9, 30)),
+      ]);
+
+    const result = await fetchOrders(page, plugin, {
+      region: "de",
+      startDate: "2026-10-01",
+      endDate: "2026-10-31",
+    });
+
+    expect(mockedExtractOrderHeaders).toHaveBeenCalledTimes(2);
+    expect(result.orders.map(({ id }) => id)).toEqual(["recent-1", "recent-2"]);
+    expect(result.errors).toEqual([]);
+  });
+
+  it("still excludes undated orders when the single retry also finds no dates", async (): Promise<void> => {
+    mockedExtractOrderHeaders
+      .mockResolvedValueOnce([order("undated-1", null)])
+      .mockResolvedValueOnce([order("undated-1", null)]);
+
+    const result = await fetchOrders(page, plugin, {
+      region: "de",
+      startDate: "2026-10-01",
+      endDate: "2026-10-31",
+    });
+
+    expect(mockedExtractOrderHeaders).toHaveBeenCalledTimes(2);
+    expect(result.orders).toEqual([]);
+    expect(result.errors).toEqual([
+      "Excluded 1 order with missing or invalid dates from the bounded result.",
+    ]);
   });
 });
