@@ -284,4 +284,44 @@ describe("fetchOrders date range orchestration", () => {
         );
     },
   );
+
+  it("retries once when a bounded post-login page initially renders all cards without dates", async (): Promise<void> => {
+    mockedExtractOrderHeaders
+      .mockResolvedValueOnce([
+        order("recent-1", null),
+        order("recent-2", null),
+      ])
+      .mockResolvedValueOnce([
+        order("recent-1", new Date(2026, 9, 31)),
+        order("recent-2", new Date(2026, 9, 30)),
+      ]);
+
+    const result = await fetchOrders(page, plugin, {
+      region: "de",
+      startDate: "2026-10-01",
+      endDate: "2026-10-31",
+    });
+
+    expect(mockedExtractOrderHeaders).toHaveBeenCalledTimes(2);
+    expect(result.orders.map(({ id }) => id)).toEqual(["recent-1", "recent-2"]);
+    expect(result.errors).toEqual([]);
+  });
+
+  it("still excludes undated orders when the single retry also finds no dates", async (): Promise<void> => {
+    mockedExtractOrderHeaders
+      .mockResolvedValueOnce([order("undated-1", null)])
+      .mockResolvedValueOnce([order("undated-1", null)]);
+
+    const result = await fetchOrders(page, plugin, {
+      region: "de",
+      startDate: "2026-10-01",
+      endDate: "2026-10-31",
+    });
+
+    expect(mockedExtractOrderHeaders).toHaveBeenCalledTimes(2);
+    expect(result.orders).toEqual([]);
+    expect(result.errors).toEqual([
+      "Excluded 1 order with missing or invalid dates from the bounded result.",
+    ]);
+  });
 });

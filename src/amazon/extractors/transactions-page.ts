@@ -615,8 +615,8 @@ function parseTransactionText(
 ): Transaction | null {
   // Extract date
   const datePatterns = [
-    /(\w+\s+\d{1,2},?\s+\d{4})/, // "January 15, 2024"
-    /(\d{1,2}\s+\w+\s+\d{4})/, // "15 January 2024"
+    /([\p{L}.]+\s+\d{1,2},?\s+\d{4})/u, // "January 15, 2024"
+    /(\d{1,2}\.?\s+[\p{L}.]+\s+\d{4})/u, // "15 January 2024" / "15. März 2024"
     /(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})/, // "01/15/2024"
   ];
 

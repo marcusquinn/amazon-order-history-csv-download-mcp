@@ -7,7 +7,10 @@ import { Page } from "playwright";
 import { appendFileSync } from "fs";
 import { OrderHeader, OrderStatus } from "../../core/types/order";
 import { parseMoney } from "../../core/types/money";
-import { parseDate } from "../../core/utils/date";
+import {
+  dateToIsoString,
+  extractLocalizedOrderDate,
+} from "../../core/utils/date";
 import {
   getTextByXPaths,
   firstMatchingStrategy,
@@ -167,52 +170,10 @@ async function extractOrderId(
 /**
  * Extract order date from an order card element.
  * Uses pre-fetched text content to avoid multiple slow calls.
- * Supports both US format (Month DD, YYYY) and UK format (DD Month YYYY).
+ * Supports localized date formats and labels across Amazon regions.
  */
-async function extractOrderDate(allText: string): Promise<Date | null> {
-  // Month names pattern (for matching)
-  const monthsPattern =
-    "January|February|March|April|May|June|July|August|September|October|November|December";
-
-  // Pattern 1: US format after "Order placed" - "October 14, 2024"
-  const usAfterPlaced = allText.match(
-    new RegExp(
-      `(?:Order placed|ORDER PLACED)\\s*\\n?\\s*((${monthsPattern})\\s+\\d{1,2},?\\s+\\d{4})`,
-      "i",
-    ),
-  );
-  if (usAfterPlaced) {
-    return parseDate(usAfterPlaced[1]);
-  }
-
-  // Pattern 2: UK format after "Order placed" - "14 October 2024"
-  const ukAfterPlaced = allText.match(
-    new RegExp(
-      `(?:Order placed|ORDER PLACED)\\s*\\n?\\s*(\\d{1,2}\\s+(${monthsPattern})\\s+\\d{4})`,
-      "i",
-    ),
-  );
-  if (ukAfterPlaced) {
-    return parseDate(ukAfterPlaced[1]);
-  }
-
-  // Pattern 3: UK format anywhere - "14 November 2024"
-  const ukAnywhere = allText.match(
-    new RegExp(`(\\d{1,2}\\s+(${monthsPattern})\\s+\\d{4})`, "i"),
-  );
-  if (ukAnywhere) {
-    return parseDate(ukAnywhere[1]);
-  }
-
-  // Pattern 4: US format anywhere - "November 14, 2024"
-  const usAnywhere = allText.match(
-    new RegExp(`((${monthsPattern})\\s+\\d{1,2},?\\s+\\d{4})`, "i"),
-  );
-  if (usAnywhere) {
-    return parseDate(usAnywhere[1]);
-  }
-
-  return null;
+export function extractOrderDate(allText: string): Date | null {
+  return extractLocalizedOrderDate(allText);
 }
 
 /**
@@ -845,7 +806,7 @@ export async function extractOrderHeaders(
         continue;
       }
 
-      const date = await extractOrderDate(text);
+      const date = extractOrderDate(text);
       const total = extractOrderTotal(text, currency);
 
       // Build detail URL directly from order ID (much faster than querying DOM)
@@ -906,7 +867,7 @@ export async function extractOrderHeaders(
         .filter(Boolean)
         .join(", ");
       debug(
-        `[extractOrderHeaders] Added order ${id}: ${date?.toISOString()?.split("T")[0]} - ${total.formatted} [${status.label}]${extras ? " (" + extras + ")" : ""}`,
+        `[extractOrderHeaders] Added order ${id}: ${dateToIsoString(date)} - ${total.formatted} [${status.label}]${extras ? ` (${extras})` : ""}`,
       );
     } catch (error) {
       debug(
@@ -956,9 +917,12 @@ export async function goToNextPage(page: Page): Promise<boolean> {
       await page.waitForLoadState("domcontentloaded");
       // Wait for order cards to appear instead of fixed delay
       await page
-        .waitForSelector('.order-card, [class*="order-card"], .a-box-group', {
-          timeout: 3000,
-        })
+        .waitForSelector(
+          '[data-component="orderCard"], .order-card, .js-order-card, [class*="order-card"]',
+          {
+            timeout: 5000,
+          },
+        )
         .catch(() => {});
       return true;
     }
