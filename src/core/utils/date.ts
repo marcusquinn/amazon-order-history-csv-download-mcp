@@ -248,34 +248,34 @@ function parseMonthName(monthStr: string): number | null {
   return null;
 }
 
-const LOCALIZED_MONTH_PATTERN = Array.from(
-  new Set(
-    Object.entries(MONTH_NAMES)
-      .filter(([lang]) => lang !== "numeric" && lang !== "ja")
-      .flatMap(([, names]) => Object.keys(names)),
-  ),
-)
-  .sort((a, b) => b.length - a.length)
-  .join("|");
-
-const ORDER_PLACED_LABEL_PATTERN = [
-  "Order placed",
-  "Bestellung aufgegeben",
-  "Commande effectuée",
-  "Commande passée",
-  "Pedido realizado",
-  "Ordine effettuato",
-  "Bestelling geplaatst",
+const ORDER_PLACED_LABELS = [
+  "order placed",
+  "bestellung aufgegeben",
+  "commande effectuée",
+  "commande passée",
+  "pedido realizado",
+  "ordine effettuato",
+  "bestelling geplaatst",
   "注文日",
-].join("|");
-
-const DATE_FRAGMENT_PATTERNS: RegExp[] = [
-  /\d{4}年\d{1,2}月\d{1,2}日/u,
-  new RegExp(`\\d{1,2}\\s+de\\s+(?:${LOCALIZED_MONTH_PATTERN})\\.?\\s+de\\s+\\d{4}`, "iu"),
-  new RegExp(`\\d{1,2}\\.?\\s+(?:${LOCALIZED_MONTH_PATTERN})\\.?\\s+\\d{4}`, "iu"),
-  new RegExp(`(?:${LOCALIZED_MONTH_PATTERN})\\.?\\s+\\d{1,2},?\\s+\\d{4}`, "iu"),
-  /\d{4}-\d{2}-\d{2}/,
 ];
+
+const DATE_CANDIDATE_PATTERNS: RegExp[] = [
+  /\d{4}年\d{1,2}月\d{1,2}日/gu,
+  /\d{1,2}\s+de\s+[\p{L}.]+\s+de\s+\d{4}/giu,
+  /\d{1,2}\.?\s+[\p{L}.]+\s+\d{4}/giu,
+  /[\p{L}.]+\s+\d{1,2},?\s+\d{4}/giu,
+  /\d{4}-\d{2}-\d{2}/g,
+];
+
+function findFirstParsedDate(slice: string): Date | null {
+  for (const pattern of DATE_CANDIDATE_PATTERNS) {
+    for (const match of slice.matchAll(pattern)) {
+      const parsed = parseDate(match[0]);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
 
 /**
  * Extract an order date from localized card/page text.
@@ -285,28 +285,17 @@ const DATE_FRAGMENT_PATTERNS: RegExp[] = [
 export function extractLocalizedOrderDate(text: string): Date | null {
   if (!text) return null;
 
-  for (const fragment of DATE_FRAGMENT_PATTERNS) {
-    const labeled = text.match(
-      new RegExp(
-        `(?:${ORDER_PLACED_LABEL_PATTERN}):?\\s*\\n?\\s*(${fragment.source})`,
-        "iu",
-      ),
-    );
-    if (labeled) {
-      const parsed = parseDate(labeled[1]);
+  const lower = text.toLowerCase();
+  for (const label of ORDER_PLACED_LABELS) {
+    const idx = lower.indexOf(label);
+    if (idx !== -1) {
+      const afterLabel = text.slice(idx + label.length, idx + label.length + 64);
+      const parsed = findFirstParsedDate(afterLabel);
       if (parsed) return parsed;
     }
   }
 
-  for (const fragment of DATE_FRAGMENT_PATTERNS) {
-    const anywhere = text.match(fragment);
-    if (anywhere) {
-      const parsed = parseDate(anywhere[0]);
-      if (parsed) return parsed;
-    }
-  }
-
-  return null;
+  return findFirstParsedDate(text);
 }
 
 /**

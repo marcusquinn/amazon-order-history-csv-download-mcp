@@ -867,7 +867,7 @@ export async function extractOrderHeaders(
         .filter(Boolean)
         .join(", ");
       debug(
-        `[extractOrderHeaders] Added order ${id}: ${dateToIsoString(date)} - ${total.formatted} [${status.label}]${extras ? " (" + extras + ")" : ""}`,
+        `[extractOrderHeaders] Added order ${id}: ${dateToIsoString(date)} - ${total.formatted} [${status.label}]${extras ? ` (${extras})` : ""}`,
       );
     } catch (error) {
       debug(
