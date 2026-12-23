@@ -15,7 +15,7 @@
 [![Languages by lines of code](docs/metrics/badges/languages.svg)](docs/metrics/repo-metrics.md)
 <!-- aidevops:badges:end -->
 
-[![Version](https://img.shields.io/badge/Version-0.5.0-blue)](https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/releases)
+[![Version](https://img.shields.io/badge/Version-0.5.1-blue)](https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/releases)
 [![MCP](https://img.shields.io/badge/MCP-Compatible-green.svg)](https://modelcontextprotocol.io)
 [![AGENTS.md](https://img.shields.io/badge/AGENTS.md-Compliant-blue.svg)](https://agents.md/)
 

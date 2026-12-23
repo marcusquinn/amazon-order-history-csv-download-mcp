@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-23
+
+### Added
+
+- Auto-detected Amazon Business account support across all 16 regions, reporting `isBusiness` in `check_amazon_auth_status`, routing order history through the Amazon Business hash-routed SPA (`/gp/css/order-history?ref_=abn_yadd_ad_your_orders#time/<year>/pagination/<page>/`) with `#timeFilterDropdown` year fallback and order-ID-change pagination waits (#40, #60)
+
+### Fixed
+
+- Amazon Business order extraction now recognizes `#ordersContainer .order`, `#yourOrderInfoSection .order`, `.a-box-group.order`, and `.yohtmlc-order-id` containers, preserves card-level detail and invoice URLs, avoids sign-in false positives on Business login pages, and accepts `business.<domain>` hosts in region lookup and invoice PDF validation (#40, #60)
+
 ## [0.5.0] - 2026-12-23
 
 ### Added
@@ -167,7 +177,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Multi-region date and currency parsing utilities
 - XPath extraction strategies for Amazon DOM
 
-[Unreleased]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.4.1...v0.4.2
