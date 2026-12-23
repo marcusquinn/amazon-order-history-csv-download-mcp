@@ -27,6 +27,46 @@ import { extractItems } from "./extractors/items";
 import { extractShipments } from "./extractors/shipments";
 import { extractTransactions } from "./extractors/transactions";
 
+const SIGN_IN_INDICATORS: readonly string[] = [
+  "#signInSubmit",
+  "#ap_email",
+  'input[name="email"]',
+  "#ap_password",
+  '[data-action="sign-in"]',
+  ".auth-pagelet-container",
+];
+
+const LOGGED_IN_INDICATORS: readonly string[] = [
+  "#nav-link-accountList",
+  "#nav-orders",
+  ".abnav-accountfor",
+  "select#timeFilterDropdown",
+  'select[name="selectedB2BGroupKey"]',
+  ".nav-line-1",
+  "#nav-al-container",
+];
+
+const ORDER_PAGE_CONTENT_MARKERS: readonly string[] = [
+  "your-orders",
+  "order-card",
+  "orderCard",
+  "yohtmlc-order-id",
+  "ordersContainer",
+  "yourOrderInfoSection",
+];
+
+async function hasAnySelector(
+  page: Page,
+  selectors: readonly string[],
+): Promise<boolean> {
+  for (const selector of selectors) {
+    if ((await page.locator(selector).count()) > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Amazon platform plugin.
  */
@@ -50,11 +90,9 @@ export class AmazonPlugin extends BasePlatformPlugin {
 
     try {
       // Check current URL - if already on Amazon, don't navigate again
-      const currentUrl = page.url();
-      if (!currentUrl.includes(regionConfig.domain)) {
+      if (!page.url().includes(regionConfig.domain)) {
         const url = `https://www.${regionConfig.domain}/gp/css/order-history`;
         await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
-        // Wait for page content instead of fixed delay
         await page
           .waitForSelector(
             ".order-card, .yohtmlc-order-id, .abnav-accountfor, #timeFilterDropdown, #signInSubmit, #ap_email, .a-box-group",
@@ -63,8 +101,11 @@ export class AmazonPlugin extends BasePlatformPlugin {
           .catch(() => {});
       }
 
-      // Check for sign-in URLs first so Business sign-in pages never false-positive
-      if (isSignInUrl(page.url())) {
+      // Check for sign-in URLs and indicators first so Business sign-in pages never false-positive
+      if (
+        isSignInUrl(page.url()) ||
+        (await hasAnySelector(page, SIGN_IN_INDICATORS))
+      ) {
         return {
           authenticated: false,
           region,
@@ -72,76 +113,35 @@ export class AmazonPlugin extends BasePlatformPlugin {
         };
       }
 
-      // Check for sign-in page indicators (multiple patterns)
-      const signInIndicators = [
-        "#signInSubmit",
-        "#ap_email",
-        'input[name="email"]',
-        "#ap_password",
-        '[data-action="sign-in"]',
-        ".auth-pagelet-container",
-      ];
-
-      for (const selector of signInIndicators) {
-        const count = await page.locator(selector).count();
-        if (count > 0) {
-          return {
-            authenticated: false,
-            region,
-            message: "Not logged in - sign in required",
-          };
-        }
-      }
-
       const isBusiness = await detectBusinessAccount(page);
 
-      // If we're on any Amazon page that's NOT a sign-in page, we're probably logged in
-      // Check for common logged-in indicators (consumer and Amazon Business)
-      const loggedInIndicators = [
-        "#nav-link-accountList",
-        "#nav-orders",
-        ".abnav-accountfor",
-        "select#timeFilterDropdown",
-        'select[name="selectedB2BGroupKey"]',
-        ".nav-line-1",
-        "#nav-al-container",
-      ];
+      if (await hasAnySelector(page, LOGGED_IN_INDICATORS)) {
+        const username = await getTextByXPaths(
+          page,
+          [
+            '//span[@id="nav-link-accountList-nav-line-1"]',
+            '//*[@class="abnav-accountfor"]',
+            '//span[contains(@class, "nav-line-1")]',
+          ],
+          "",
+        );
 
-      for (const selector of loggedInIndicators) {
-        const count = await page.locator(selector).count();
-        if (count > 0) {
-          // Try to get username
-          const username = await getTextByXPaths(
-            page,
-            [
-              '//span[@id="nav-link-accountList-nav-line-1"]',
-              '//*[@class="abnav-accountfor"]',
-              '//span[contains(@class, "nav-line-1")]',
-            ],
-            "",
-          );
-
-          return {
-            authenticated: true,
-            username: username || undefined,
-            region,
-            isBusiness,
-            message: isBusiness
-              ? "Authenticated (Amazon Business)"
-              : "Authenticated",
-          };
-        }
+        return {
+          authenticated: true,
+          username: username || undefined,
+          region,
+          isBusiness,
+          message: isBusiness
+            ? "Authenticated (Amazon Business)"
+            : "Authenticated",
+        };
       }
 
-      // Check if page contains order-related content
       const pageContent = await page.content();
       if (
-        pageContent.includes("your-orders") ||
-        pageContent.includes("order-card") ||
-        pageContent.includes("orderCard") ||
-        pageContent.includes("yohtmlc-order-id") ||
-        pageContent.includes("ordersContainer") ||
-        pageContent.includes("yourOrderInfoSection")
+        ORDER_PAGE_CONTENT_MARKERS.some((marker) =>
+          pageContent.includes(marker),
+        )
       ) {
         return {
           authenticated: true,

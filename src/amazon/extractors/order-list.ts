@@ -963,6 +963,72 @@ export async function hasNextPage(page: Page): Promise<boolean> {
   }
 }
 
+async function waitForNextPageCards(
+  page: Page,
+  previousOrderIds: string[],
+): Promise<boolean> {
+  if (previousOrderIds.length > 0) {
+    return waitForOrderCardsChange(
+      page,
+      previousOrderIds,
+      NEXT_PAGE_LOAD_TIMEOUT_MS,
+    );
+  }
+  return page
+    .waitForSelector(ORDER_CARD_READY_SELECTOR, { timeout: 5000 })
+    .then(() => true)
+    .catch(() => false);
+}
+
+async function clickNextPaginationControl(
+  page: Page,
+  previousOrderIds: string[],
+  hasBusinessFallback: boolean,
+): Promise<boolean> {
+  const nextControl = page
+    .locator(
+      ".a-pagination .a-last:not(.a-disabled) a, .a-pagination .a-last:not(.a-disabled) button",
+    )
+    .first();
+  const fallbackControl = page
+    .locator(".a-pagination .a-last:not(.a-disabled)")
+    .first();
+  const clickTarget =
+    (await nextControl.count()) > 0 ? nextControl : fallbackControl;
+
+  if ((await clickTarget.count()) === 0) {
+    return false;
+  }
+
+  const previousUrl = page.url();
+  await clickTarget.click({ timeout: NEXT_PAGE_CLICK_TIMEOUT_MS });
+  await page
+    .waitForLoadState("domcontentloaded", {
+      timeout: NEXT_PAGE_LOAD_TIMEOUT_MS,
+    })
+    .catch(() => {});
+
+  if (previousOrderIds.length > 0) {
+    return waitForOrderCardsChange(
+      page,
+      previousOrderIds,
+      NEXT_PAGE_LOAD_TIMEOUT_MS,
+    );
+  }
+
+  const cardsReady = await waitForNextPageCards(page, []);
+  const currentUrl = page.url();
+  if (currentUrl === previousUrl && !cardsReady) {
+    if (!hasBusinessFallback) {
+      debug(
+        `[goToNextPage] Pagination did not advance: URL unchanged (${currentUrl}) and no order cards appeared`,
+      );
+    }
+    return false;
+  }
+  return cardsReady || currentUrl !== previousUrl;
+}
+
 /**
  * Navigate to the next page of orders.
  * Supports both full-page reloads (consumer) and hash-routed SPA updates (Amazon Business).
@@ -975,81 +1041,27 @@ export async function goToNextPage(
   const businessNextUrl = options?.businessNextUrl;
 
   try {
-    const nextControl = page
-      .locator(
-        ".a-pagination .a-last:not(.a-disabled) a, .a-pagination .a-last:not(.a-disabled) button",
-      )
-      .first();
-    const fallbackControl = page
-      .locator(".a-pagination .a-last:not(.a-disabled)")
-      .first();
-    const clickTarget =
-      (await nextControl.count()) > 0 ? nextControl : fallbackControl;
-
-    if ((await clickTarget.count()) > 0) {
-      const previousUrl = page.url();
-      await clickTarget.click({ timeout: NEXT_PAGE_CLICK_TIMEOUT_MS });
-      await page
-        .waitForLoadState("domcontentloaded", {
-          timeout: NEXT_PAGE_LOAD_TIMEOUT_MS,
-        })
-        .catch(() => {});
-
-      if (previousOrderIds.length > 0) {
-        const cardsChanged = await waitForOrderCardsChange(
-          page,
-          previousOrderIds,
-          NEXT_PAGE_LOAD_TIMEOUT_MS,
-        );
-        if (cardsChanged) {
-          return true;
-        }
-      }
-
-      const cardsReady = await page
-        .waitForSelector(ORDER_CARD_READY_SELECTOR, {
-          timeout: 5000,
-        })
-        .then(() => true)
-        .catch(() => false);
-      const currentUrl = page.url();
-      if (currentUrl !== previousUrl && cardsReady && previousOrderIds.length === 0) {
-        return true;
-      }
-      if (currentUrl === previousUrl && !cardsReady && !businessNextUrl) {
-        debug(
-          `[goToNextPage] Pagination did not advance: URL unchanged (${currentUrl}) and no order cards appeared`,
-        );
-        return false;
-      }
-      if (!businessNextUrl) {
-        return cardsReady || currentUrl !== previousUrl;
-      }
+    const clicked = await clickNextPaginationControl(
+      page,
+      previousOrderIds,
+      Boolean(businessNextUrl),
+    );
+    if (clicked) {
+      return true;
     }
 
-    // Amazon Business SPA fallback: navigate directly via hash pagination URL
-    if (businessNextUrl) {
-      debug(
-        `[goToNextPage] Falling back to Amazon Business hash pagination: ${businessNextUrl}`,
-      );
-      await page.goto(businessNextUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: NEXT_PAGE_LOAD_TIMEOUT_MS,
-      });
-      if (previousOrderIds.length > 0) {
-        return await waitForOrderCardsChange(
-          page,
-          previousOrderIds,
-          NEXT_PAGE_LOAD_TIMEOUT_MS,
-        );
-      }
-      return await page
-        .waitForSelector(ORDER_CARD_READY_SELECTOR, { timeout: 5000 })
-        .then(() => true)
-        .catch(() => false);
+    if (!businessNextUrl) {
+      return false;
     }
 
-    return false;
+    debug(
+      `[goToNextPage] Falling back to Amazon Business hash pagination: ${businessNextUrl}`,
+    );
+    await page.goto(businessNextUrl, {
+      waitUntil: "domcontentloaded",
+      timeout: NEXT_PAGE_LOAD_TIMEOUT_MS,
+    });
+    return await waitForNextPageCards(page, previousOrderIds);
   } catch (error) {
     debug(`[goToNextPage] Error: ${error}`);
     return false;

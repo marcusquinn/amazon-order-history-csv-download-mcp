@@ -95,7 +95,10 @@ export function isBusinessTimePageUrl(
   try {
     const parsed = new URL(url);
     const pathname = parsed.pathname.toLowerCase();
-    const normalizedHash = parsed.hash.replace(/\/+$/, "").toLowerCase();
+    let normalizedHash = parsed.hash.toLowerCase();
+    while (normalizedHash.endsWith("/")) {
+      normalizedHash = normalizedHash.slice(0, -1);
+    }
     return (
       pathname.includes("/gp/css/order-history") &&
       normalizedHash === `#time/${year}/pagination/${pageNumber}`
@@ -200,7 +203,7 @@ export async function detectBusinessAccount(page: Page): Promise<boolean> {
         return true;
       }
     } catch {
-      continue;
+      // Ignore transient selector errors while probing DOM state
     }
   }
 
@@ -234,15 +237,15 @@ export async function selectBusinessYearFilter(
       if (!select) return { targetValue: null, alreadySelected: false };
 
       const options = Array.from(select.options);
-      const exactCandidates = [
+      const exactCandidates = new Set([
         targetYear,
         `year-${targetYear}`,
         `yoAllOrders-${targetYear}`,
-      ];
+      ]);
       const match = options.find((option) => {
         const value = option.value.trim();
         const label = (option.textContent || "").trim();
-        return exactCandidates.includes(value) || label === targetYear;
+        return exactCandidates.has(value) || label === targetYear;
       });
 
       if (!match) return { targetValue: null, alreadySelected: false };
@@ -308,20 +311,23 @@ export async function waitForOrderCardsChange(
           ),
         );
 
+        const orderIdHrefRe = /orderID=([0-9-]+)/;
+        const standardOrderIdRe = /\b(\d{3}-\d{7}-\d{7})\b/;
+        const freshOrderIdRe =
+          /\b([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\b/i;
+
         for (const node of idNodes) {
           const href = node.getAttribute("href") || "";
-          const hrefMatch = href.match(/orderID=([0-9-]+)/);
+          const hrefMatch = orderIdHrefRe.exec(href);
           if (hrefMatch) {
             idSet.add(hrefMatch[1]);
           }
           const text = node.textContent || "";
-          const stdMatch = text.match(/\b(\d{3}-\d{7}-\d{7})\b/);
+          const stdMatch = standardOrderIdRe.exec(text);
           if (stdMatch) {
             idSet.add(stdMatch[1]);
           }
-          const freshMatch = text.match(
-            /\b([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\b/i,
-          );
+          const freshMatch = freshOrderIdRe.exec(text);
           if (freshMatch) {
             idSet.add(freshMatch[1]);
           }
