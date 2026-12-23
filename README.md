@@ -78,7 +78,11 @@ Add to your MCP client configuration (e.g., Claude Desktop):
 Source checkouts can instead use `node` with the absolute path to
 `dist/index.js`.
 
-#### Multiple Amazon Accounts
+#### Multiple Amazon Accounts & Amazon Business
+
+Amazon Business accounts are auto-detected (reported as `isBusiness: true` by
+`check_amazon_auth_status`) and automatically use Amazon Business hash-routed
+order history pagination and card-level detail/invoice URLs.
 
 By default, Playwright stores browser session data in
 `~/.amazon-order-history-mcp/browser-data`. Set `AMAZON_ORDERS_BROWSER_DATA_DIR`

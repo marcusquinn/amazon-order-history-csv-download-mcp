@@ -12,6 +12,7 @@ import { Item, extractAsinFromUrl } from "../../core/types/item";
 import { OrderHeader, Payment } from "../../core/types/order";
 import { Money, parseMoney } from "../../core/types/money";
 import { getRegionByCode } from "../regions";
+import { isAllowedAmazonUrl, isSignInUrl } from "../business";
 import { extractDataComponentItems } from "./items";
 
 /**
@@ -78,7 +79,10 @@ export async function extractFromInvoice(
   const domain = regionConfig?.domain || "amazon.com";
   const currency = regionConfig?.currency || "USD";
 
-  const invoiceUrl = getInvoiceUrl(header.orderId, domain);
+  const invoiceUrl =
+    header.invoiceUrl && isAllowedAmazonUrl(header.invoiceUrl, domain)
+      ? header.invoiceUrl
+      : getInvoiceUrl(header.orderId, domain);
   console.error(`[invoice] Navigating to invoice: ${invoiceUrl}`);
 
   // Navigate to invoice page
@@ -92,7 +96,7 @@ export async function extractFromInvoice(
   console.error(`[invoice] Current URL after navigation: ${currentUrl}`);
 
   // If we got redirected to sign-in or order history, log it
-  if (currentUrl.includes("signin") || currentUrl.includes("ap/signin")) {
+  if (currentUrl.includes("signin") || isSignInUrl(currentUrl)) {
     console.error(
       `[invoice] Redirected to sign-in page - authentication required`,
     );

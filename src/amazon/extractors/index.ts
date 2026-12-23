@@ -4,12 +4,14 @@
 
 // Order list extraction
 export {
+  ORDER_CARD_READY_SELECTOR,
   extractOrderList,
   extractOrderHeaders,
   extractExpectedOrderCount,
   hasNextPage,
   goToNextPage,
 } from "./order-list";
+export type { GoToNextPageOptions } from "./order-list";
 
 // Order details extraction
 export { extractOrderDetails, extractOrderHeader } from "./order-details";

@@ -11,12 +11,21 @@ import { Item } from "../core/types/item";
 import { Shipment } from "../core/types/shipment";
 import { Transaction } from "../core/types/transaction";
 import {
+  ORDER_CARD_READY_SELECTOR,
   extractOrderHeaders,
   extractOrderDetails,
   hasNextPage,
   goToNextPage,
 } from "../amazon/extractors";
 import { extractFromInvoice } from "../amazon/extractors/invoice";
+import {
+  detectBusinessAccount,
+  getBusinessOrderListUrl,
+  hasPaginationContainer,
+  isBusinessTimePageUrl,
+  selectBusinessYearFilter,
+  waitForOrderCardsChange,
+} from "../amazon/business";
 import { getRegionByCode } from "../amazon/regions";
 import { selectFallbackItems } from "./item-reconciliation";
 
@@ -139,11 +148,51 @@ function dateValue(date: Date): number {
   );
 }
 
-const ORDER_CARD_READY_SELECTOR =
-  '[data-component="orderCard"], .order-card, .js-order-card, [class*="order-card"]';
+const BUSINESS_HYDRATION_TIMEOUT_MS = 10000;
+const BUSINESS_DEFAULT_PAGE_SIZE = 10;
+const INITIAL_ORDER_LIST_READY_SELECTOR = `${ORDER_CARD_READY_SELECTOR}, .abnav-accountfor, select#timeFilterDropdown, select[name="selectedB2BGroupKey"], #signInSubmit, #ap_email`;
 
 function hasValidDate(header: OrderHeader): boolean {
   return Boolean(header.date && !Number.isNaN(header.date.getTime()));
+}
+
+async function navigateBusinessYearPage(
+  page: Page,
+  region: string,
+  requestedYear: number,
+  previousOrderIds: string[],
+): Promise<void> {
+  const businessUrl = getBusinessOrderListUrl(region, requestedYear, 1);
+  console.error(
+    `[fetch-orders] Navigating Amazon Business order history: ${businessUrl}`,
+  );
+  await page.goto(businessUrl, {
+    waitUntil: "domcontentloaded",
+    timeout: 60000,
+  });
+
+  if (previousOrderIds.length > 0) {
+    await waitForOrderCardsChange(
+      page,
+      previousOrderIds,
+      BUSINESS_HYDRATION_TIMEOUT_MS,
+    );
+  } else {
+    await page
+      .waitForSelector(ORDER_CARD_READY_SELECTOR, {
+        timeout: BUSINESS_HYDRATION_TIMEOUT_MS,
+      })
+      .catch(() => {});
+  }
+
+  const changedViaDropdown = await selectBusinessYearFilter(page, requestedYear);
+  if (changedViaDropdown) {
+    await waitForOrderCardsChange(
+      page,
+      previousOrderIds,
+      BUSINESS_HYDRATION_TIMEOUT_MS,
+    );
+  }
 }
 
 function appendInvalidDateSummary(
@@ -470,25 +519,36 @@ export async function fetchOrders(
 
     let excludedInvalidDateCount = 0;
     let reachedLimit = false;
+    let isBusinessAccount = false;
+    let previousYearOrderIds: string[] = [];
 
     for (const requestedYear of years) {
-      const listUrl = plugin.getOrderListUrl(region, { year: requestedYear });
-
-      console.error(`[fetch-orders] Navigating to: ${listUrl}`);
       onProgress?.(
         `Navigating to ${requestedYear} order history...`,
         result.orders.length,
         0,
       );
-      await page.goto(listUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: 60000,
-      });
-      await page
-        .waitForSelector(ORDER_CARD_READY_SELECTOR, {
-          timeout: 5000,
-        })
-        .catch(() => {});
+
+      if (isBusinessAccount) {
+        await navigateBusinessYearPage(
+          page,
+          region,
+          requestedYear,
+          previousYearOrderIds,
+        );
+      } else {
+        const listUrl = plugin.getOrderListUrl(region, { year: requestedYear });
+        console.error(`[fetch-orders] Navigating to: ${listUrl}`);
+        await page.goto(listUrl, {
+          waitUntil: "domcontentloaded",
+          timeout: 60000,
+        });
+        await page
+          .waitForSelector(INITIAL_ORDER_LIST_READY_SELECTOR, {
+            timeout: 5000,
+          })
+          .catch(() => {});
+      }
       console.error(`[fetch-orders] Page loaded, URL: ${page.url()}`);
 
       console.error(`[fetch-orders] Checking auth...`);
@@ -503,9 +563,30 @@ export async function fetchOrders(
         return result;
       }
 
+      if (!isBusinessAccount) {
+        isBusinessAccount =
+          Boolean(authStatus.isBusiness) || (await detectBusinessAccount(page));
+        if (
+          isBusinessAccount &&
+          !isBusinessTimePageUrl(page.url(), requestedYear, 1)
+        ) {
+          await navigateBusinessYearPage(
+            page,
+            region,
+            requestedYear,
+            previousYearOrderIds,
+          );
+          console.error(
+            `[fetch-orders] Business SPA page loaded, URL: ${page.url()}`,
+          );
+        }
+      }
+
       let pageNum = 1;
       let hasMore = true;
+      let probedNextPage = false;
       const seenPageSignatures = new Set<string>();
+      const seenOrderIdBatches = new Set<string>();
 
       while (hasMore) {
         console.error(
@@ -534,6 +615,7 @@ export async function fetchOrders(
           }
         }
         const currentPageUrl = page.url();
+        const currentOrderIds = pageHeaders.map((h) => h.id);
         console.error(
           `[fetch-orders] Found ${pageHeaders.length} orders on ${requestedYear} page ${pageNum} (URL: ${currentPageUrl})`,
         );
@@ -543,21 +625,32 @@ export async function fetchOrders(
             `[fetch-orders] Zero order cards matched on ${requestedYear} page ${pageNum} at ${currentPageUrl}`,
           );
           if (pageNum > 1) {
-            const msg = `Pagination stopped early for ${requestedYear} on page ${pageNum}: no orders extracted at ${currentPageUrl}.`;
-            console.error(`[fetch-orders] ${msg}`);
-            result.errors.push(msg);
+            if (!probedNextPage) {
+              const msg = `Pagination stopped early for ${requestedYear} on page ${pageNum}: no orders extracted at ${currentPageUrl}.`;
+              console.error(`[fetch-orders] ${msg}`);
+              result.errors.push(msg);
+            }
             break;
           }
         } else {
-          const pageSignature = `${currentPageUrl}::${pageHeaders.map((h) => h.id).join(",")}`;
-          if (seenPageSignatures.has(pageSignature)) {
-            const msg = `Pagination stopped early for ${requestedYear} on page ${pageNum}: repeated page content detected at ${currentPageUrl}.`;
-            console.error(`[fetch-orders] ${msg}`);
-            result.errors.push(msg);
+          const orderIdsSignature = currentOrderIds.join(",");
+          const pageSignature = `${currentPageUrl}::${orderIdsSignature}`;
+          if (
+            seenPageSignatures.has(pageSignature) ||
+            seenOrderIdBatches.has(orderIdsSignature)
+          ) {
+            if (!probedNextPage) {
+              const msg = `Pagination stopped early for ${requestedYear} on page ${pageNum}: repeated page content detected at ${currentPageUrl}.`;
+              console.error(`[fetch-orders] ${msg}`);
+              result.errors.push(msg);
+            }
             break;
           }
           seenPageSignatures.add(pageSignature);
+          seenOrderIdBatches.add(orderIdsSignature);
+          previousYearOrderIds = currentOrderIds;
         }
+        probedNextPage = false;
 
         const acceptedHeaders = pageHeaders.filter((header) => {
           if (!isDateBounded) return true;
@@ -603,9 +696,50 @@ export async function fetchOrders(
             result.errors.push(msg);
             break;
           }
-          const navigated = await goToNextPage(page);
+          const navigated = isBusinessAccount
+            ? await goToNextPage(page, {
+                previousOrderIds: currentOrderIds,
+                businessNextUrl: getBusinessOrderListUrl(
+                  region,
+                  requestedYear,
+                  pageNum + 1,
+                ),
+              })
+            : await goToNextPage(page);
           console.error(`[fetch-orders] Navigated to next: ${navigated}`);
           if (!navigated) break;
+          pageNum++;
+        } else if (
+          isBusinessAccount &&
+          pageHeaders.length >= BUSINESS_DEFAULT_PAGE_SIZE &&
+          !(await hasPaginationContainer(page))
+        ) {
+          if (pageNum >= MAX_ORDER_LIST_PAGES) {
+            const msg = `Pagination stopped early for ${requestedYear}: reached maximum page limit (${MAX_ORDER_LIST_PAGES}) at ${currentPageUrl}.`;
+            console.error(`[fetch-orders] ${msg}`);
+            result.errors.push(msg);
+            break;
+          }
+          const nextBusinessUrl = getBusinessOrderListUrl(
+            region,
+            requestedYear,
+            pageNum + 1,
+          );
+          console.error(
+            `[fetch-orders] Probing next Amazon Business hash page: ${nextBusinessUrl}`,
+          );
+          await page.goto(nextBusinessUrl, {
+            waitUntil: "domcontentloaded",
+            timeout: 60000,
+          });
+          const changed = await waitForOrderCardsChange(
+            page,
+            currentOrderIds,
+            BUSINESS_HYDRATION_TIMEOUT_MS,
+          );
+          if (!changed) break;
+          hasMore = true;
+          probedNextPage = true;
           pageNum++;
         }
       }
@@ -681,6 +815,7 @@ export async function fetchOrders(
           date: order.date,
           total: order.total,
           detailUrl: order.detailUrl,
+          invoiceUrl: order.invoiceUrl,
           recipient: recipientStr,
           platform: order.platform,
           region: order.region,

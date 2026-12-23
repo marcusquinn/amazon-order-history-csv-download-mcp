@@ -1521,6 +1521,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                     region,
                   },
                   authenticated: authStatus.authenticated,
+                  isBusiness: authStatus.isBusiness,
                   username: authStatus.username,
                   message: authStatus.message,
                   loginUrl: authStatus.authenticated

@@ -73,10 +73,18 @@ export async function downloadAmazonInvoice(
     };
   }
 
+  const allowedHostnames = new Set([
+    expectedUrl.hostname,
+    `business.${domain.toLowerCase()}`,
+  ]);
+  const validPath =
+    currentUrl.pathname === expectedUrl.pathname ||
+    currentUrl.pathname.startsWith(`${expectedUrl.pathname}/`);
+
   if (
     currentUrl.protocol !== "https:" ||
-    currentUrl.hostname !== expectedUrl.hostname ||
-    currentUrl.pathname !== expectedUrl.pathname
+    !allowedHostnames.has(currentUrl.hostname.toLowerCase()) ||
+    !validPath
   ) {
     return {
       success: false,
