@@ -8,6 +8,7 @@ import { Item } from "../core/types/item";
 import { Shipment, DeliveryStatus } from "../core/types/shipment";
 import { Transaction } from "../core/types/transaction";
 import { Money } from "../core/types/money";
+import { dateToIsoString } from "../core/utils/date";
 import { resolveItemCount } from "./item-reconciliation";
 
 /**
@@ -82,7 +83,7 @@ function formatMoney(money: Money | undefined): string {
  */
 function formatDate(date: Date | null | undefined): string {
   if (!date) return "";
-  return date.toISOString().split("T")[0];
+  return dateToIsoString(date);
 }
 
 /**

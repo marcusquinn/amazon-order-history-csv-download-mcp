@@ -133,6 +133,13 @@ function dateValue(date: Date): number {
   );
 }
 
+const ORDER_CARD_READY_SELECTOR =
+  '[data-component="orderCard"], .order-card, .js-order-card, [class*="order-card"]';
+
+function hasValidDate(header: OrderHeader): boolean {
+  return Boolean(header.date && !Number.isNaN(header.date.getTime()));
+}
+
 function appendInvalidDateSummary(
   result: FetchOrdersResult,
   excludedInvalidDateCount: number,
@@ -472,8 +479,8 @@ export async function fetchOrders(
         timeout: 60000,
       });
       await page
-        .waitForSelector('.order-card, [class*="order-card"], .a-box-group', {
-          timeout: 3000,
+        .waitForSelector(ORDER_CARD_READY_SELECTOR, {
+          timeout: 5000,
         })
         .catch(() => {});
       console.error(`[fetch-orders] Page loaded, URL: ${page.url()}`);
@@ -503,7 +510,22 @@ export async function fetchOrders(
           0,
         );
 
-        const pageHeaders = await extractOrderHeaders(page, region);
+        let pageHeaders = await extractOrderHeaders(page, region);
+        // On a cold post-login load, order cards can briefly render without
+        // hydrated date text; retry once before excluding all cards on the page.
+        if (
+          isDateBounded &&
+          pageHeaders.length > 0 &&
+          pageHeaders.every((header) => !hasValidDate(header))
+        ) {
+          await page
+            .waitForSelector(ORDER_CARD_READY_SELECTOR, { timeout: 2000 })
+            .catch(() => {});
+          const retriedHeaders = await extractOrderHeaders(page, region);
+          if (retriedHeaders.some((header) => hasValidDate(header))) {
+            pageHeaders = retriedHeaders;
+          }
+        }
         console.error(
           `[fetch-orders] Found ${pageHeaders.length} orders on ${requestedYear} page ${pageNum}`,
         );
