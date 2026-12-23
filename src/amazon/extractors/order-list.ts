@@ -8,10 +8,7 @@ import { appendFileSync } from "fs";
 import { OrderHeader, OrderStatus } from "../../core/types/order";
 import { parseMoney } from "../../core/types/money";
 import { parseDate } from "../../core/utils/date";
-import {
-  getTextByXPaths,
-  firstMatchingStrategy,
-} from "../../core/utils/extraction";
+import { getTextByXPaths } from "../../core/utils/extraction";
 import { getRegionByCode } from "../regions";
 
 // Bounded timeout for per-card order ID locator queries (avoids 30s Playwright default stalls)
@@ -108,80 +105,55 @@ async function extractOrderId(
   card: import("playwright").Locator,
 ): Promise<string> {
   // Strategy 1: Data popover attribute
-  const strategy1 = async (): Promise<string | null> => {
-    const locator = card.locator("[data-a-popover]").first();
-    if ((await locator.count().catch(() => 0)) === 0) {
-      return null;
-    }
-    const popoverAttr = await locator
+  const popoverLocator = card.locator("[data-a-popover]").first();
+  if ((await popoverLocator.count().catch(() => 0)) > 0) {
+    const popoverAttr = await popoverLocator
       .getAttribute("data-a-popover", { timeout: ORDER_ID_LOCATOR_TIMEOUT_MS })
       .catch(() => null);
-    if (popoverAttr) {
-      const match = popoverAttr.match(/orderId['":\s]+([0-9-]+)/);
-      if (match) return match[1];
-    }
-    return null;
-  };
+    const match = popoverAttr?.match(/orderId['":\s]+([0-9-]+)/);
+    if (match) return match[1];
+  }
 
   // Strategy 2: Order ID span with class
-  const strategy2 = async (): Promise<string | null> => {
-    const locator = card
-      .locator('.yohtmlc-order-id span, [data-test-id="order-id"]')
-      .first();
-    if ((await locator.count().catch(() => 0)) === 0) {
-      return null;
-    }
-    const text = await locator
+  const orderIdLocator = card
+    .locator('.yohtmlc-order-id span, [data-test-id="order-id"]')
+    .first();
+  if ((await orderIdLocator.count().catch(() => 0)) > 0) {
+    const spanText = await orderIdLocator
       .textContent({ timeout: ORDER_ID_LOCATOR_TIMEOUT_MS })
       .catch(() => null);
-    if (text) {
-      const cleaned = text.replace(/[^0-9-]/g, "").trim();
+    if (spanText) {
+      const cleaned = spanText.replace(/[^0-9-]/g, "").trim();
       if (cleaned.match(/^\d{3}-\d{7}-\d{7}$/)) return cleaned;
     }
-    return null;
-  };
+  }
 
-  // Strategy 3: Any element containing order ID pattern (standard 3-7-7 format)
-  const strategy3 = async (): Promise<string | null> => {
-    const text = await card
-      .textContent({ timeout: ORDER_ID_LOCATOR_TIMEOUT_MS })
-      .catch(() => "");
-    const match = text?.match(/(\d{3}-\d{7}-\d{7})/);
-    return match ? match[1] : null;
-  };
+  // Strategy 3 & 3b: Any element containing standard 3-7-7 or Amazon Fresh 2025+ UUID order ID
+  const cardText = await card
+    .textContent({ timeout: ORDER_ID_LOCATOR_TIMEOUT_MS })
+    .catch(() => "");
+  if (cardText) {
+    const standardMatch = cardText.match(/(\d{3}-\d{7}-\d{7})/);
+    if (standardMatch) return standardMatch[1];
 
-  // Strategy 3b: Amazon Fresh 2025+ hex format (8-4-4-4-12 UUID format)
-  // From AZAD: [a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}
-  const strategy3b = async (): Promise<string | null> => {
-    const text = await card
-      .textContent({ timeout: ORDER_ID_LOCATOR_TIMEOUT_MS })
-      .catch(() => "");
-    const match = text?.match(
+    // Amazon Fresh 2025+ hex format (8-4-4-4-12 UUID format, from AZAD)
+    const freshMatch = cardText.match(
       /([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i,
     );
-    return match ? match[1] : null;
-  };
+    if (freshMatch) return freshMatch[1];
+  }
 
   // Strategy 4: Link with order ID
-  const strategy4 = async (): Promise<string | null> => {
-    const locator = card.locator('a[href*="orderID="]').first();
-    if ((await locator.count().catch(() => 0)) === 0) {
-      return null;
-    }
-    const href = await locator
+  const linkLocator = card.locator('a[href*="orderID="]').first();
+  if ((await linkLocator.count().catch(() => 0)) > 0) {
+    const href = await linkLocator
       .getAttribute("href", { timeout: ORDER_ID_LOCATOR_TIMEOUT_MS })
       .catch(() => null);
-    if (href) {
-      const match = href.match(/orderID=([0-9-]+)/);
-      if (match) return match[1];
-    }
-    return null;
-  };
+    const match = href?.match(/orderID=([0-9-]+)/);
+    if (match) return match[1];
+  }
 
-  return firstMatchingStrategy(
-    [strategy1, strategy2, strategy3, strategy3b, strategy4],
-    "",
-  );
+  return "";
 }
 
 /**
