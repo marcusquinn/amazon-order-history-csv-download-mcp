@@ -48,7 +48,7 @@ npx --yes playwright install chromium
 npx --yes amz-order-history-csv-mcp
 ```
 
-Node.js 18 or newer is required.
+Node.js 20 or newer is required.
 
 For source development, clone the repository and build it locally:
 
