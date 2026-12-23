@@ -7,9 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 ### Added
 
 - `download_amazon_invoice` MCP tool for validated, atomically published Amazon invoice PDFs (#29)
+- Documentation for `AMAZON_ORDERS_BROWSER_DATA_DIR` custom persistent browser profile isolation across `README.md` and `AGENTS.md` (#53, #57)
+
+### Fixed
+
+- MCP server `initialize` responses now report the live `package.json` version instead of a stale hardcoded string (#32)
+- Local calendar dates in CSV and JSON exports no longer shift back a day in timezones east of UTC, multi-locale order date parsing supports Unicode accented month names (including French `fév`), and unhydrated first bounded fetches perform a bounded retry (#37, #56)
+- Grocery and Whole Foods enhanced-grid orders now report full item counts and preserve invoice rows and unambiguous prices on detail fallback (#39, #50, #54)
+- Bare `$` amounts in `CAD`, `AUD`, and `MXN` regions now preserve the region default currency while honoring explicit `C$`, `A$`, and `MX$` prefixes (#45, #52)
+- Order-list ID extraction and pagination now use bounded Playwright timeouts, transition checks, and pagination loop guards with URL/selector diagnostics to prevent hangs (#40, #53, #57)
+
+### Security
+
+- Resolved all 24 `npm audit` dependency vulnerabilities (0 remaining) across runtime and development dependencies (#44, #51, #55)
+
+### Changed
+
+- Aligned Node.js runtime support and CI matrices to Node.js >=20 (`[20, 22, 24]`) and pinned Playwright integration CI to `ubuntu-24.04` (#44, #51, #55)
 
 ## [0.4.3] - 2026-09-04
 
@@ -148,7 +167,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Multi-region date and currency parsing utilities
 - XPath extraction strategies for Amazon DOM
 
-[Unreleased]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/marcusquinn/amazon-order-history-csv-download-mcp/compare/v0.4.0...v0.4.1
