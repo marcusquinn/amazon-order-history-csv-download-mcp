@@ -14,6 +14,11 @@ import {
 } from "../../core/utils/extraction";
 import { getRegionByCode } from "../regions";
 
+// Bounded timeout for per-card order ID locator queries (avoids 30s Playwright default stalls)
+const ORDER_ID_LOCATOR_TIMEOUT_MS = 500;
+const NEXT_PAGE_CLICK_TIMEOUT_MS = 5000;
+const NEXT_PAGE_LOAD_TIMEOUT_MS = 10000;
+
 // Debug logger that writes to file
 function debug(msg: string): void {
   const line = `[${new Date().toISOString()}] ${msg}\n`;
@@ -87,8 +92,11 @@ async function findOrderCards(
   }
 
   // Log page content hint for debugging
-  const title = await page.title();
-  debug(`[findOrderCards] No order cards found. Page title: ${title}`);
+  const title = await page.title().catch(() => "");
+  const currentUrl = page.url();
+  debug(
+    `[findOrderCards] No order cards found. URL: ${currentUrl}, Page title: ${title}, tried ${selectors.length} selectors (${selectors.join(", ")})`,
+  );
 
   return [];
 }
@@ -100,11 +108,13 @@ async function extractOrderId(
   card: import("playwright").Locator,
 ): Promise<string> {
   // Strategy 1: Data popover attribute
-  const strategy1 = async () => {
-    const popoverAttr = await card
-      .locator("[data-a-popover]")
-      .first()
-      .getAttribute("data-a-popover")
+  const strategy1 = async (): Promise<string | null> => {
+    const locator = card.locator("[data-a-popover]").first();
+    if ((await locator.count().catch(() => 0)) === 0) {
+      return null;
+    }
+    const popoverAttr = await locator
+      .getAttribute("data-a-popover", { timeout: ORDER_ID_LOCATOR_TIMEOUT_MS })
       .catch(() => null);
     if (popoverAttr) {
       const match = popoverAttr.match(/orderId['":\s]+([0-9-]+)/);
@@ -114,11 +124,15 @@ async function extractOrderId(
   };
 
   // Strategy 2: Order ID span with class
-  const strategy2 = async () => {
-    const text = await card
+  const strategy2 = async (): Promise<string | null> => {
+    const locator = card
       .locator('.yohtmlc-order-id span, [data-test-id="order-id"]')
-      .first()
-      .textContent()
+      .first();
+    if ((await locator.count().catch(() => 0)) === 0) {
+      return null;
+    }
+    const text = await locator
+      .textContent({ timeout: ORDER_ID_LOCATOR_TIMEOUT_MS })
       .catch(() => null);
     if (text) {
       const cleaned = text.replace(/[^0-9-]/g, "").trim();
@@ -128,16 +142,20 @@ async function extractOrderId(
   };
 
   // Strategy 3: Any element containing order ID pattern (standard 3-7-7 format)
-  const strategy3 = async () => {
-    const text = await card.textContent().catch(() => "");
+  const strategy3 = async (): Promise<string | null> => {
+    const text = await card
+      .textContent({ timeout: ORDER_ID_LOCATOR_TIMEOUT_MS })
+      .catch(() => "");
     const match = text?.match(/(\d{3}-\d{7}-\d{7})/);
     return match ? match[1] : null;
   };
 
   // Strategy 3b: Amazon Fresh 2025+ hex format (8-4-4-4-12 UUID format)
   // From AZAD: [a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}
-  const strategy3b = async () => {
-    const text = await card.textContent().catch(() => "");
+  const strategy3b = async (): Promise<string | null> => {
+    const text = await card
+      .textContent({ timeout: ORDER_ID_LOCATOR_TIMEOUT_MS })
+      .catch(() => "");
     const match = text?.match(
       /([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})/i,
     );
@@ -145,11 +163,13 @@ async function extractOrderId(
   };
 
   // Strategy 4: Link with order ID
-  const strategy4 = async () => {
-    const href = await card
-      .locator('a[href*="orderID="]')
-      .first()
-      .getAttribute("href")
+  const strategy4 = async (): Promise<string | null> => {
+    const locator = card.locator('a[href*="orderID="]').first();
+    if ((await locator.count().catch(() => 0)) === 0) {
+      return null;
+    }
+    const href = await locator
+      .getAttribute("href", { timeout: ORDER_ID_LOCATOR_TIMEOUT_MS })
       .catch(() => null);
     if (href) {
       const match = href.match(/orderID=([0-9-]+)/);
@@ -935,16 +955,29 @@ export async function hasNextPage(page: Page): Promise<boolean> {
  */
 export async function goToNextPage(page: Page): Promise<boolean> {
   try {
-    const nextButton = page.locator(".a-pagination .a-last:not(.a-disabled) a");
+    const nextButton = page
+      .locator(".a-pagination .a-last:not(.a-disabled) a")
+      .first();
     if ((await nextButton.count()) > 0) {
-      await nextButton.click();
-      await page.waitForLoadState("domcontentloaded");
+      const previousUrl = page.url();
+      await nextButton.click({ timeout: NEXT_PAGE_CLICK_TIMEOUT_MS });
+      await page.waitForLoadState("domcontentloaded", {
+        timeout: NEXT_PAGE_LOAD_TIMEOUT_MS,
+      });
       // Wait for order cards to appear instead of fixed delay
-      await page
+      const cardsReady = await page
         .waitForSelector('.order-card, [class*="order-card"], .a-box-group', {
           timeout: 3000,
         })
-        .catch(() => {});
+        .then(() => true)
+        .catch(() => false);
+      const currentUrl = page.url();
+      if (currentUrl === previousUrl && !cardsReady) {
+        debug(
+          `[goToNextPage] Pagination did not advance: URL unchanged (${currentUrl}) and no order cards appeared`,
+        );
+        return false;
+      }
       return true;
     }
     return false;

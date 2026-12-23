@@ -78,6 +78,35 @@ Add to your MCP client configuration (e.g., Claude Desktop):
 Source checkouts can instead use `node` with the absolute path to
 `dist/index.js`.
 
+#### Multiple Amazon Accounts
+
+By default, Playwright stores browser session data in
+`~/.amazon-order-history-mcp/browser-data`. Set `AMAZON_ORDERS_BROWSER_DATA_DIR`
+to use isolated Chromium profiles for separate Amazon accounts (for example,
+Personal and Business accounts running as two MCP server instances without
+profile lock contention):
+
+```json
+{
+  "mcpServers": {
+    "amazon-orders-personal": {
+      "command": "npx",
+      "args": ["--yes", "amz-order-history-csv-mcp"],
+      "env": {
+        "AMAZON_ORDERS_BROWSER_DATA_DIR": "/path/to/.amazon-order-history-mcp/browser-data-personal"
+      }
+    },
+    "amazon-orders-business": {
+      "command": "npx",
+      "args": ["--yes", "amz-order-history-csv-mcp"],
+      "env": {
+        "AMAZON_ORDERS_BROWSER_DATA_DIR": "/path/to/.amazon-order-history-mcp/browser-data-business"
+      }
+    }
+  }
+}
+```
+
 ### Usage
 
 Once configured, you can ask your AI assistant:

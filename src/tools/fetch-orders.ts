@@ -20,6 +20,12 @@ import { extractFromInvoice } from "../amazon/extractors/invoice";
 import { getRegionByCode } from "../amazon/regions";
 
 /**
+ * Safety upper bound on order-list pagination per year (~2,000 orders/year at 10/page)
+ * to prevent infinite loops if Amazon pagination controls stop advancing.
+ */
+export const MAX_ORDER_LIST_PAGES = 200;
+
+/**
  * Parse invoice address lines into simple line1-line7 structure.
  */
 function parseInvoiceAddressLines(lines: string[]): {
@@ -491,6 +497,7 @@ export async function fetchOrders(
 
       let pageNum = 1;
       let hasMore = true;
+      const seenPageSignatures = new Set<string>();
 
       while (hasMore) {
         console.error(
@@ -503,9 +510,31 @@ export async function fetchOrders(
         );
 
         const pageHeaders = await extractOrderHeaders(page, region);
+        const currentPageUrl = page.url();
         console.error(
-          `[fetch-orders] Found ${pageHeaders.length} orders on ${requestedYear} page ${pageNum}`,
+          `[fetch-orders] Found ${pageHeaders.length} orders on ${requestedYear} page ${pageNum} (URL: ${currentPageUrl})`,
         );
+
+        if (pageHeaders.length === 0) {
+          console.error(
+            `[fetch-orders] Zero order cards matched on ${requestedYear} page ${pageNum} at ${currentPageUrl}`,
+          );
+          if (pageNum > 1) {
+            const msg = `Pagination stopped early for ${requestedYear} on page ${pageNum}: no orders extracted at ${currentPageUrl}.`;
+            console.error(`[fetch-orders] ${msg}`);
+            result.errors.push(msg);
+            break;
+          }
+        } else {
+          const pageSignature = `${currentPageUrl}::${pageHeaders.map((h) => h.id).join(",")}`;
+          if (seenPageSignatures.has(pageSignature)) {
+            const msg = `Pagination stopped early for ${requestedYear} on page ${pageNum}: repeated page content detected at ${currentPageUrl}.`;
+            console.error(`[fetch-orders] ${msg}`);
+            result.errors.push(msg);
+            break;
+          }
+          seenPageSignatures.add(pageSignature);
+        }
 
         const acceptedHeaders = pageHeaders.filter((header) => {
           if (!isDateBounded) return true;
@@ -545,6 +574,12 @@ export async function fetchOrders(
         hasMore = await hasNextPage(page);
         console.error(`[fetch-orders] Has next page: ${hasMore}`);
         if (hasMore) {
+          if (pageNum >= MAX_ORDER_LIST_PAGES) {
+            const msg = `Pagination stopped early for ${requestedYear}: reached maximum page limit (${MAX_ORDER_LIST_PAGES}) at ${currentPageUrl}.`;
+            console.error(`[fetch-orders] ${msg}`);
+            result.errors.push(msg);
+            break;
+          }
           const navigated = await goToNextPage(page);
           console.error(`[fetch-orders] Navigated to next: ${navigated}`);
           if (!navigated) break;

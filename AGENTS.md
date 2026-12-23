@@ -135,7 +135,7 @@ amazon-order-history-csv-download-mcp/
 
 ### Credential Storage
 
-- Browser session data stored in `.browser-data/` (gitignored)
+- Browser session data stored in `~/.amazon-order-history-mcp/browser-data` by default (overridable via `AMAZON_ORDERS_BROWSER_DATA_DIR` for separate Personal/Business profiles)
 - No credentials stored in code or config files
 - Session cookies managed by Playwright
 
