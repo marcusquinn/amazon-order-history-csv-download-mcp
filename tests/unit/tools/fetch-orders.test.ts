@@ -9,7 +9,10 @@ import {
 } from "../../../src/amazon/extractors";
 import type { OrderHeader } from "../../../src/core/types/order";
 import type { OrderListParams } from "../../../src/core/types/platform";
-import { fetchOrders } from "../../../src/tools/fetch-orders";
+import {
+  fetchOrders,
+  MAX_ORDER_LIST_PAGES,
+} from "../../../src/tools/fetch-orders";
 
 jest.mock("../../../src/amazon/extractors/invoice", () => ({
   extractFromInvoice: jest.fn(),
@@ -223,6 +226,115 @@ describe("fetchOrders date range orchestration", () => {
 
     expect(getOrderListUrl).toHaveBeenCalledWith("us", { year: 2021 });
     expect(result.orders.map(({ id }) => id)).toEqual(["dated", "undated"]);
+    expect(result.errors).toEqual([]);
+  });
+
+  it("stops pagination when repeated URL and order IDs indicate a non-advancing page", async () => {
+    const repeatedPage = [
+      order("111-1111111-1111111", new Date(2025, 3, 1)),
+      order("222-2222222-2222222", new Date(2025, 3, 2)),
+    ];
+    mockedExtractOrderHeaders.mockResolvedValue(repeatedPage);
+    mockedHasNextPage.mockResolvedValue(true);
+    mockedGoToNextPage.mockResolvedValue(true);
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      year: 2025,
+    });
+
+    expect(mockedExtractOrderHeaders).toHaveBeenCalledTimes(2);
+    expect(mockedGoToNextPage).toHaveBeenCalledTimes(1);
+    expect(result.orders.map(({ id }) => id)).toEqual([
+      "111-1111111-1111111",
+      "222-2222222-2222222",
+    ]);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("repeated page content");
+  });
+
+  it("stops pagination on an empty page after page 1", async () => {
+    mockedExtractOrderHeaders
+      .mockResolvedValueOnce([
+        order("111-1111111-1111111", new Date(2025, 3, 1)),
+      ])
+      .mockResolvedValue([]);
+    mockedHasNextPage.mockResolvedValue(true);
+    mockedGoToNextPage.mockResolvedValue(true);
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      year: 2025,
+    });
+
+    expect(mockedExtractOrderHeaders).toHaveBeenCalledTimes(2);
+    expect(mockedGoToNextPage).toHaveBeenCalledTimes(1);
+    expect(result.orders.map(({ id }) => id)).toEqual(["111-1111111-1111111"]);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("no orders extracted");
+  });
+
+  it("stops pagination at MAX_ORDER_LIST_PAGES when hasNextPage never becomes false", async () => {
+    let callCount = 0;
+    mockedExtractOrderHeaders.mockImplementation(async () => {
+      callCount++;
+      return [order(`order-${callCount}`, new Date(2025, 0, 1))];
+    });
+    mockedHasNextPage.mockResolvedValue(true);
+    mockedGoToNextPage.mockImplementation(async () => {
+      currentUrl = `https://www.amazon.com/your-orders/orders?year=2025&startIndex=${callCount * 10}`;
+      return true;
+    });
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      year: 2025,
+    });
+
+    expect(mockedExtractOrderHeaders).toHaveBeenCalledTimes(
+      MAX_ORDER_LIST_PAGES,
+    );
+    expect(mockedGoToNextPage).toHaveBeenCalledTimes(MAX_ORDER_LIST_PAGES - 1);
+    expect(result.orders).toHaveLength(MAX_ORDER_LIST_PAGES);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain(
+      `maximum page limit (${MAX_ORDER_LIST_PAGES})`,
+    );
+  });
+
+  it("collects all distinct pages cleanly during normal multi-page traversal", async () => {
+    mockedExtractOrderHeaders
+      .mockResolvedValueOnce([order("page-1-a", new Date(2025, 4, 3))])
+      .mockResolvedValueOnce([order("page-2-a", new Date(2025, 4, 2))])
+      .mockResolvedValueOnce([order("page-3-a", new Date(2025, 4, 1))]);
+    mockedHasNextPage
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+    mockedGoToNextPage
+      .mockImplementationOnce(async () => {
+        currentUrl =
+          "https://www.amazon.com/your-orders/orders?year=2025&startIndex=10";
+        return true;
+      })
+      .mockImplementationOnce(async () => {
+        currentUrl =
+          "https://www.amazon.com/your-orders/orders?year=2025&startIndex=20";
+        return true;
+      });
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      year: 2025,
+    });
+
+    expect(mockedExtractOrderHeaders).toHaveBeenCalledTimes(3);
+    expect(mockedGoToNextPage).toHaveBeenCalledTimes(2);
+    expect(result.orders.map(({ id }) => id)).toEqual([
+      "page-1-a",
+      "page-2-a",
+      "page-3-a",
+    ]);
     expect(result.errors).toEqual([]);
   });
 
