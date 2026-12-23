@@ -33,6 +33,7 @@ import {
   GiftCardTransactionCSVData,
   downloadAmazonInvoice,
   isValidAmazonOrderId,
+  resolveItemCount,
 } from "./tools";
 import { extractTransactionsFromPage } from "./amazon/extractors/transactions-page";
 import {
@@ -833,7 +834,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                     total: o.total,
                     status: o.status?.label || "Unknown",
                     // Use itemCount from order header (extracted from list page) or fall back to items array length
-                    itemCount: o.itemCount ?? o.items?.length ?? 0,
+                    itemCount: resolveItemCount(o),
                     shipmentCount: o.shipments?.length || 0,
                     // Enhanced order header data from list page
                     subtotal: o.subtotal,

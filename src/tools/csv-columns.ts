@@ -8,6 +8,7 @@ import { Item } from "../core/types/item";
 import { Shipment, DeliveryStatus } from "../core/types/shipment";
 import { Transaction } from "../core/types/transaction";
 import { Money } from "../core/types/money";
+import { resolveItemCount } from "./item-reconciliation";
 
 /**
  * Order data for CSV export (simplified interface to avoid complex type intersections).
@@ -104,7 +105,7 @@ export const ORDER_CSV_COLUMNS: CSVColumn<OrderCSVData>[] = [
   {
     key: "itemCount",
     header: "Items",
-    getValue: (o) => o.itemCount ?? o.items?.length ?? 0,
+    getValue: (o) => resolveItemCount(o) ?? "",
   },
 
   // Shipping address (up to 7 lines) - available from order card popover
