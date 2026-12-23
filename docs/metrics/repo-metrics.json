@@ -1,7 +1,7 @@
 {
   "schema": "aidevops.repo-metrics.v1",
   "schema_version": 1,
-  "generated_at": "2026-12-21T11:44:53Z",
+  "generated_at": "2026-12-23T04:22:14Z",
   "tool": {
     "name": "aidevops repo-metrics",
     "version": "1.0.0"
@@ -12,11 +12,11 @@
   },
   "summary": {
     "source_files": 67,
-    "code": 17853,
+    "code": 17900,
     "comments": 1744,
     "blanks": 1792,
     "languages": 8,
-    "dependencies": 485
+    "dependencies": 484
   },
   "languages": [
     {
@@ -25,16 +25,16 @@
       "code": 9514,
       "comments": 1646,
       "blanks": 1385,
-      "percentage": 53.29,
+      "percentage": 53.15,
       "color": "#3178c6"
     },
     {
       "name": "JSON",
       "files": 5,
-      "code": 6837,
+      "code": 6884,
       "comments": 0,
       "blanks": 0,
-      "percentage": 38.3,
+      "percentage": 38.46,
       "color": "#292929"
     },
     {
@@ -43,7 +43,7 @@
       "code": 658,
       "comments": 0,
       "blanks": 264,
-      "percentage": 3.69,
+      "percentage": 3.68,
       "color": "#083fa1"
     },
     {
@@ -52,7 +52,7 @@
       "code": 385,
       "comments": 51,
       "blanks": 78,
-      "percentage": 2.16,
+      "percentage": 2.15,
       "color": "#cb171e"
     },
     {
@@ -61,7 +61,7 @@
       "code": 153,
       "comments": 10,
       "blanks": 34,
-      "percentage": 0.86,
+      "percentage": 0.85,
       "color": "#89e051"
     },
     {
@@ -96,8 +96,8 @@
     "direct": 14,
     "runtime": 3,
     "dev": 11,
-    "locked": 485,
-    "total": 485,
+    "locked": 484,
+    "total": 484,
     "ecosystems": [
       "npm"
     ],
@@ -108,7 +108,7 @@
         "direct": 14,
         "runtime": 3,
         "dev": 11,
-        "locked": 485,
+        "locked": 484,
         "dependencies": [
           "@modelcontextprotocol/sdk",
           "@types/jest",
