@@ -12,14 +12,17 @@ import { Page } from "playwright";
 import { Transaction } from "../../core/types/transaction";
 import { parseMoney, getCurrencySymbol } from "../../core/types/money";
 import { parseDate } from "../../core/utils/date";
+import { assertNotCheckpoint } from "../checkpoint";
 import { getRegionByCode } from "../regions";
 
 interface BrowserElement {
   textContent: string | null;
   classList: { contains: (className: string) => boolean };
+  querySelector: (selector: string) => BrowserElement | null;
   querySelectorAll: (selector: string) => ArrayLike<BrowserElement>;
   getAttribute: (name: string) => string | null;
   closest: (selector: string) => BrowserElement | null;
+  parentElement?: BrowserElement | null;
 }
 
 interface BrowserDocument {
@@ -37,11 +40,17 @@ interface RawApxTransaction {
   orderIds: string[];
   vendor: string;
   status: string;
+  rowAnchor?: string;
 }
 
 const APX_TRANSACTION_SELECTOR =
   ".apx-transactions-line-item-component-container";
 const APX_PAGE_TRANSITION_TIMEOUT_MS = 10000;
+type ScrollAdvanceMode = "pagination" | "scroll";
+type MergeMode = "initial" | ScrollAdvanceMode;
+
+// Stable virtualized-row anchors are kept out of serialized Transaction fields.
+const transactionRowAnchors = new WeakMap<Transaction, string>();
 
 /**
  * Parse an amount from the transactions page, trusting the region's currency.
@@ -87,6 +96,7 @@ export async function extractTransactionsFromPage(
   // Navigate to transactions page
   onProgress?.("Loading transactions page...", 0);
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
+  assertNotCheckpoint(page, "while loading the transactions page");
 
   // Wait for transactions to load (current "apx" structure or legacy selectors)
   await page
@@ -95,24 +105,40 @@ export async function extractTransactionsFromPage(
       { timeout: 10000 },
     )
     .catch(() => {});
+  assertNotCheckpoint(page, "while loading the transactions page");
 
   // Give initial content time to render
   await page.waitForTimeout(1000);
+  assertNotCheckpoint(page, "while loading the transactions page");
 
   let allTransactions: Transaction[] = [];
   let pageCount = 0;
   let previousCount = 0;
   let stableCount = 0;
+  let nextMergeMode: MergeMode = "initial";
 
   // The transactions page is paginated (Previous/Next page buttons).
   // Walk pages until there's no enabled Next button, we pass the start date,
   // or we hit the page limit (reuses maxScrolls as a page cap).
   while (pageCount < maxScrolls) {
-    // Extract current transactions
-    const pageTransactions = await extractVisibleTransactions(page, currency);
+    assertNotCheckpoint(page, "before extracting transactions");
 
-    // Merge with existing (deduplicate)
-    allTransactions = mergeTransactions(allTransactions, pageTransactions);
+    // Extract current transactions
+    let pageTransactions: Transaction[];
+    try {
+      pageTransactions = await extractVisibleTransactions(page, currency);
+    } catch (error) {
+      assertNotCheckpoint(page, "after extracting transactions");
+      throw error;
+    }
+    assertNotCheckpoint(page, "after extracting transactions");
+
+    // Merge with existing (overlap-aware)
+    allTransactions = mergeTransactions(
+      allTransactions,
+      pageTransactions,
+      nextMergeMode,
+    );
 
     onProgress?.(
       `Found ${allTransactions.length} transactions...`,
@@ -149,9 +175,11 @@ export async function extractTransactionsFromPage(
 
     // Move to the next page if there is one
     const advanced = await goToNextPage(page);
+    assertNotCheckpoint(page, "during transactions pagination");
     if (!advanced) {
       break;
     }
+    nextMergeMode = advanced;
     pageCount++;
   }
 
@@ -275,6 +303,30 @@ async function extractStrategyApx(
     };
 
     const browserWindow = globalThis as unknown as BrowserWindow;
+    const getRowAnchor = (el: BrowserElement): string | undefined => {
+      let node: BrowserElement | null | undefined = el;
+      for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
+        for (const attr of [
+          "data-row-index",
+          "data-index",
+          "aria-rowindex",
+          "aria-posinset",
+        ]) {
+          const raw = node.getAttribute(attr);
+          if (raw && /^\d+$/.test(raw.trim())) return `idx:${raw.trim()}`;
+        }
+        const style = node.getAttribute("style") || "";
+        const translateY = /translateY\(\s*(-?[\d.]+)px/i.exec(style);
+        if (translateY) return `y:${Math.round(Number(translateY[1]))}`;
+        const translate3d = /translate3d\(\s*-?[\d.]+px\s*,\s*(-?[\d.]+)px/i.exec(
+          style,
+        );
+        if (translate3d) return `y:${Math.round(Number(translate3d[1]))}`;
+        const top = /(?:^|;)\s*top\s*:\s*(-?[\d.]+)px/i.exec(style);
+        if (top) return `y:${Math.round(Number(top[1]))}`;
+      }
+      return undefined;
+    };
     const nodes = Array.from(
       browserWindow.document.querySelectorAll(
         ".apx-transaction-date-container, .apx-transactions-line-item-component-container",
@@ -292,6 +344,7 @@ async function extractStrategyApx(
       results.push({
         dateText: currentDate,
         orderIds: getOrderIds(node),
+        rowAnchor: getRowAnchor(node),
         ...getTransactionFields(node),
       });
     }
@@ -309,7 +362,7 @@ async function extractStrategyApx(
       continue;
     }
 
-    transactions.push({
+    const transaction: Transaction = {
       date,
       orderIds: [...new Set(raw.orderIds)],
       amount: parseRegionMoney(raw.amountText || "0", currency),
@@ -320,7 +373,9 @@ async function extractStrategyApx(
         status: raw.status || undefined,
         isRefund: raw.amountText.trim().startsWith("+"),
       },
-    });
+    };
+    if (raw.rowAnchor) transactionRowAnchors.set(transaction, raw.rowAnchor);
+    transactions.push(transaction);
   }
 
   console.error(
@@ -379,93 +434,117 @@ async function extractStrategy0(
 /**
  * Strategy 1: Extract using data-testid attributes and modern selectors.
  * Updated for 2024+ Amazon transactions page structure.
+ *
+ * Performs the whole DOM read in a single page.evaluate() so growing
+ * infinite-scroll pages stay fast instead of issuing dozens of CDP
+ * round-trips per transaction link.
  */
 async function extractStrategy1(
   page: Page,
   currency: string,
 ): Promise<Transaction[]> {
-  const transactions: Transaction[] = [];
+  interface RawStrategy1Transaction {
+    dateText: string;
+    vendor: string;
+    cardName: string;
+    cardNumber: string;
+    orderIds: string[];
+    fullText: string;
+    rowAnchor?: string;
+  }
 
-  // Find transaction links (modern Amazon UI with data-testid)
-  const transactionLinks = await page
-    .locator('[data-testid="transaction-link"]')
-    .all();
-  console.error(
-    `[transactions-page] Strategy 1: Found ${transactionLinks.length} transaction links`,
-  );
+  const rawTransactions: RawStrategy1Transaction[] = await page.evaluate(() => {
+    const browserWindow = globalThis as unknown as BrowserWindow;
+    const getRowAnchor = (el: BrowserElement): string | undefined => {
+      let node: BrowserElement | null | undefined = el;
+      for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
+        for (const attr of [
+          "data-row-index",
+          "data-index",
+          "aria-rowindex",
+          "aria-posinset",
+        ]) {
+          const raw = node.getAttribute(attr);
+          if (raw && /^\d+$/.test(raw.trim())) return `idx:${raw.trim()}`;
+        }
+        const style = node.getAttribute("style") || "";
+        const translateY = /translateY\(\s*(-?[\d.]+)px/i.exec(style);
+        if (translateY) return `y:${Math.round(Number(translateY[1]))}`;
+        const translate3d = /translate3d\(\s*-?[\d.]+px\s*,\s*(-?[\d.]+)px/i.exec(
+          style,
+        );
+        if (translate3d) return `y:${Math.round(Number(translate3d[1]))}`;
+        const top = /(?:^|;)\s*top\s*:\s*(-?[\d.]+)px/i.exec(style);
+        if (top) return `y:${Math.round(Number(top[1]))}`;
+      }
+      return undefined;
+    };
+    const links = Array.from(
+      browserWindow.document.querySelectorAll(
+        '[data-testid="transaction-link"]',
+      ),
+    );
+    return links.map((link) => {
+      const dateSpans = Array.from(
+        link.querySelectorAll('span[data-testid="text"]'),
+      ).map((span) => (span.textContent || "").trim());
+      const cardName =
+        (link
+          .querySelector('[data-testid="method-details-name"]')
+          ?.textContent?.trim() || "");
+      const cardNumber =
+        (link
+          .querySelector('[data-testid="method-details-number"]')
+          ?.textContent?.trim() || "");
+      const textBlocks = Array.from(
+        link.querySelectorAll('div[data-testid="text"]'),
+      ).map((div) => (div.textContent || "").trim());
+      const fullText = (link.textContent || "").trim();
 
-  for (const link of transactionLinks) {
-    try {
-      // Extract date - first span[data-testid="text"] in the transaction
-      // Date format: "28 Nov 2025"
-      const dateSpans = await link.locator('span[data-testid="text"]').all();
-      let dateText = "";
-      if (dateSpans.length > 0) {
-        dateText =
-          (await dateSpans[0].textContent({ timeout: 300 }).catch(() => "")) ||
-          "";
+      const orderIdSet = new Set<string>();
+      for (const text of [...textBlocks, fullText]) {
+        const matches = text.match(/[A-Z]?\d{2,3}-\d{7}-\d{7}/g);
+        if (matches) {
+          for (const match of matches) orderIdSet.add(match);
+        }
       }
 
-      const date = parseDate(dateText.trim());
+      return {
+        dateText: dateSpans[0] || "",
+        vendor: dateSpans[2] || "",
+        cardName,
+        cardNumber,
+        orderIds: Array.from(orderIdSet),
+        fullText,
+        rowAnchor: getRowAnchor(link),
+      };
+    });
+  });
+
+  console.error(
+    `[transactions-page] Strategy 1: Found ${rawTransactions.length} transaction links`,
+  );
+
+  const transactions: Transaction[] = [];
+  for (const raw of rawTransactions) {
+    try {
+      const date = parseDate(raw.dateText);
       if (!date) {
         console.error(
-          `[transactions-page] Could not parse date: "${dateText}"`,
+          `[transactions-page] Could not parse date: "${raw.dateText}"`,
         );
         continue;
       }
 
-      // Extract vendor - usually the third span[data-testid="text"] (after date and dot separator)
-      let vendor = "";
-      if (dateSpans.length >= 3) {
-        vendor =
-          (await dateSpans[2].textContent({ timeout: 300 }).catch(() => "")) ||
-          "";
-      }
-
-      // Extract card info from method-details fields
-      const cardName =
-        (await link
-          .locator('[data-testid="method-details-name"]')
-          .textContent({ timeout: 300 })
-          .catch(() => "")) || "";
-      const cardNumber =
-        (await link
-          .locator('[data-testid="method-details-number"]')
-          .textContent({ timeout: 300 })
-          .catch(() => "")) || "";
       const cardInfo =
-        cardName && cardNumber
-          ? `${cardName} ••••${cardNumber}`
-          : cardName || "";
+        raw.cardName && raw.cardNumber
+          ? `${raw.cardName} ••••${raw.cardNumber}`
+          : raw.cardName;
 
-      // Extract order IDs - look for text containing "Order #"
-      const orderTexts = await link
-        .locator('div[data-testid="text"]')
-        .allTextContents();
-      const orderIds: string[] = [];
-      for (const text of orderTexts) {
-        // Match both standard format (203-1234567-1234567) and digital (D01-1234567-1234567)
-        const matches = text.match(/[D]?\d{3}-\d{7}-\d{7}/g);
-        if (matches) {
-          orderIds.push(...matches);
-        }
-      }
-
-      if (orderIds.length === 0) {
-        // Try getting order ID from the full link text
-        const fullText =
-          (await link.textContent({ timeout: 300 }).catch(() => "")) || "";
-        const fallbackMatches = fullText.match(/[D]?\d{3}-\d{7}-\d{7}/g);
-        if (fallbackMatches) {
-          orderIds.push(...fallbackMatches);
-        }
-      }
-
-      // Extract amount - look for text with currency symbol (bold text)
-      const fullText =
-        (await link.textContent({ timeout: 300 }).catch(() => "")) || "";
       // Match amounts like "-£47.64", "+£93.59", "£1,399.13"
-      const amountMatch = fullText.match(/([+-])?\s*([£$€])\s*([\d,]+\.?\d*)/);
+      const amountMatch = raw.fullText.match(
+        /([+-])?\s*([£$€])\s*([\d,]+\.?\d*)/,
+      );
       let amount = parseRegionMoney("0", currency);
       if (amountMatch) {
         const sign = amountMatch[1] === "+" ? "" : "-";
@@ -474,30 +553,33 @@ async function extractStrategy1(
       }
 
       // Determine if refund based on amount sign or status text
-      const isRefund =
-        fullText.includes("Refunded") ||
-        (amountMatch && amountMatch[1] === "+");
+      const isRefund = Boolean(
+        raw.fullText.includes("Refunded") ||
+          (amountMatch && amountMatch[1] === "+"),
+      );
 
       // Extract status
-      const statusMatch = fullText.match(
+      const statusMatch = raw.fullText.match(
         /\b(Pending|Charged|Refunded|Completed)\b/i,
       );
       const status = statusMatch ? statusMatch[1] : undefined;
 
-      const transaction: Transaction = {
+      transactions.push({
         date,
-        orderIds: [...new Set(orderIds)], // Deduplicate
+        orderIds: raw.orderIds,
         amount,
         cardInfo,
-        vendor: vendor.trim(),
+        vendor: raw.vendor.trim(),
         platformData: {
           source: "transactions-page",
           status,
           isRefund,
         },
-      };
-
-      transactions.push(transaction);
+      });
+      const added = transactions[transactions.length - 1];
+      if (raw.rowAnchor) {
+        transactionRowAnchors.set(added, raw.rowAnchor);
+      }
     } catch (e) {
       console.error(`[transactions-page] Error extracting transaction: ${e}`);
       continue;
@@ -684,7 +766,9 @@ function parseTransactionText(
  * (disabled buttons have no such input / carry the disabled attribute).
  * Falls back to scrolling for legacy infinite-scroll layouts.
  */
-async function goToNextPage(page: Page): Promise<boolean> {
+async function goToNextPage(
+  page: Page,
+): Promise<ScrollAdvanceMode | false> {
   const nextButton = page.locator(
     'input[name*="DefaultNextPageNavigationEvent"]:not([disabled])',
   );
@@ -711,45 +795,198 @@ async function goToNextPage(page: Page): Promise<boolean> {
         { rows: previousRows, selector: APX_TRANSACTION_SELECTOR },
         { timeout: APX_PAGE_TRANSITION_TIMEOUT_MS },
       );
-      return true;
+      return "pagination";
     } catch {
       return false;
     }
   }
 
-  // Legacy infinite-scroll layout: scroll the last item into view
-  const lastTransaction = page
-    .locator('[data-testid="transaction-link"], .transactions-line-item')
-    .last();
+  // Legacy infinite-scroll layout. Amazon virtualizes the row list, so row
+  // counts can go down as older batches render (for example 131 -> 121) even
+  // though the oldest visible row advanced. Track the last row's identity
+  // instead of only the row count.
+  const transactionRows = page.locator(
+    '[data-testid="transaction-link"], .transactions-line-item',
+  );
+  const beforeCount = await transactionRows.count().catch(() => 0);
+  if (beforeCount > 0) {
+    const lastSignature = async (): Promise<string> => {
+      if ((await transactionRows.count().catch(() => 0)) === 0) return "";
+      const signature = await transactionRows
+        .last()
+        .evaluate(
+          (el): string => {
+            const node = el as unknown as {
+              textContent?: string | null;
+              outerHTML?: string;
+            };
+            const browserGlobal = globalThis as unknown as {
+              scrollY?: number;
+              document?: {
+                scrollingElement?: { scrollTop?: number } | null;
+              };
+            };
+            return [
+              (node.textContent || "").replace(/\s+/g, " ").trim(),
+              node.outerHTML || "",
+              browserGlobal.scrollY ?? 0,
+              browserGlobal.document?.scrollingElement?.scrollTop ?? 0,
+            ].join("|");
+          },
+          undefined,
+          { timeout: 500 },
+        )
+        .catch(() => "");
+      if (signature) return signature;
+      const text = await transactionRows
+        .last()
+        .textContent({ timeout: 500 })
+        .catch(() => "");
+      return (text || "").replace(/\s+/g, " ").trim();
+    };
+    const beforeLast = await lastSignature();
 
-  const exists = await lastTransaction.count().catch(() => 0);
-  if (exists > 0) {
-    await lastTransaction.scrollIntoViewIfNeeded().catch(() => {});
-    await page.waitForTimeout(500);
-    return true;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const last = transactionRows.last();
+      await last.scrollIntoViewIfNeeded().catch(() => {});
+      await last
+        .evaluate((el) => {
+          const target = el as unknown as {
+            scrollIntoView?: (options?: { block?: string }) => void;
+          };
+          target.scrollIntoView?.({ block: "end" });
+        })
+        .catch(() => {});
+      await page.mouse.wheel(0, 3000).catch(() => {});
+
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        await page.waitForTimeout(200);
+        const afterCount = await transactionRows.count().catch(() => 0);
+        const afterLast = await lastSignature();
+        if (
+          afterCount !== beforeCount ||
+          (afterLast && afterLast !== beforeLast)
+        ) {
+          return "scroll";
+        }
+      }
+    }
   }
 
   return false;
 }
 
 /**
- * Merge transactions, removing duplicates.
+ * Merge transactions, removing overlapping virtualized windows while preserving
+ * genuinely identical transactions that appear together in the same window.
+ *
+ * Stable DOM row anchors (virtual index / translate position) make overlaps
+ * unambiguous even when consecutive rows have identical field values. When no
+ * anchors are available, fall back to the longest suffix/prefix identity match.
  */
+function mergeMatchedTransaction(
+  existingTx: Transaction,
+  incomingTx: Transaction,
+  anchor?: string,
+): Transaction {
+  const existingPlatformData = existingTx.platformData ?? {};
+  const incomingPlatformData = incomingTx.platformData ?? {};
+  const platformData: Record<string, unknown> = {
+    ...existingPlatformData,
+    ...incomingPlatformData,
+  };
+  if (
+    incomingPlatformData.status === undefined &&
+    existingPlatformData.status !== undefined
+  ) {
+    platformData.status = existingPlatformData.status;
+  }
+  const merged: Transaction = {
+    ...existingTx,
+    platformData,
+  };
+  if (anchor) transactionRowAnchors.set(merged, anchor);
+  return merged;
+}
+
 function mergeTransactions(
   existing: Transaction[],
   newTransactions: Transaction[],
+  mode: MergeMode = "scroll",
 ): Transaction[] {
-  const seen = new Set<string>();
-  const merged: Transaction[] = [];
+  if (newTransactions.length === 0) return existing;
+  if (existing.length === 0) return [...newTransactions];
+  if (mode === "pagination") return [...existing, ...newTransactions];
 
-  for (const t of [...existing, ...newTransactions]) {
-    // Create unique key from date + orderIds + amount
-    const key = `${t.date.toISOString()}-${t.orderIds.sort().join(",")}-${t.amount.amount}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(t);
+  const existingAnchors = existing.map((t) => transactionRowAnchors.get(t));
+  const incomingAnchors = newTransactions.map((t) =>
+    transactionRowAnchors.get(t),
+  );
+  if (
+    existingAnchors.every((anchor): anchor is string => Boolean(anchor)) &&
+    incomingAnchors.every((anchor): anchor is string => Boolean(anchor))
+  ) {
+    const merged = existing.slice();
+    const existingIndexByAnchor = new Map<string, number>();
+    existingAnchors.forEach((anchor, index) => {
+      if (!existingIndexByAnchor.has(anchor)) {
+        existingIndexByAnchor.set(anchor, index);
+      }
+    });
+    for (let i = 0; i < newTransactions.length; i++) {
+      const anchor = incomingAnchors[i];
+      const matchIndex = existingIndexByAnchor.get(anchor);
+      if (matchIndex !== undefined) {
+        merged[matchIndex] = mergeMatchedTransaction(
+          merged[matchIndex],
+          newTransactions[i],
+          anchor,
+        );
+        continue;
+      }
+      existingIndexByAnchor.set(anchor, merged.length);
+      merged.push(newTransactions[i]);
     }
+    return merged;
   }
 
-  return merged;
+  const identityKey = (t: Transaction): string =>
+    [
+      t.date.toISOString(),
+      [...t.orderIds].sort().join(","),
+      t.amount.amount,
+      t.amount.currency,
+      t.vendor,
+      t.cardInfo,
+      t.platformData?.isRefund ? "1" : "0",
+    ].join("|");
+
+  const maxOverlap = Math.min(existing.length, newTransactions.length);
+  for (let overlap = maxOverlap; overlap >= 1; overlap--) {
+    let matches = true;
+    for (let i = 0; i < overlap; i++) {
+      if (
+        identityKey(existing[existing.length - overlap + i]) !==
+        identityKey(newTransactions[i])
+      ) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      const merged = existing.slice();
+      for (let i = 0; i < overlap; i++) {
+        const existingIndex = existing.length - overlap + i;
+        const anchor = existingAnchors[existingIndex];
+        merged[existingIndex] = mergeMatchedTransaction(
+          merged[existingIndex],
+          newTransactions[i],
+          anchor,
+        );
+      }
+      return [...merged, ...newTransactions.slice(overlap)];
+    }
+  }
+  return [...existing, ...newTransactions];
 }
