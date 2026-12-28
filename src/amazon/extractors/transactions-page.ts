@@ -43,6 +43,16 @@ interface RawApxTransaction {
 const APX_TRANSACTION_SELECTOR =
   ".apx-transactions-line-item-component-container";
 const APX_PAGE_TRANSITION_TIMEOUT_MS = 10000;
+const AMAZON_CHECKPOINT_RE = /\/checkpoint(?:\/|$|\?)|validateCaptcha/i;
+
+function assertNotCheckpoint(page: Page, context: string): void {
+  if (AMAZON_CHECKPOINT_RE.test(page.url())) {
+    throw new Error(
+      `Amazon requested human verification (checkpoint) ${context}. ` +
+        "Complete it manually in the browser and retry; no further requests were attempted.",
+    );
+  }
+}
 
 /**
  * Parse an amount from the transactions page, trusting the region's currency.
@@ -88,6 +98,7 @@ export async function extractTransactionsFromPage(
   // Navigate to transactions page
   onProgress?.("Loading transactions page...", 0);
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
+  assertNotCheckpoint(page, "while loading the transactions page");
 
   // Wait for transactions to load (current "apx" structure or legacy selectors)
   await page
@@ -150,6 +161,7 @@ export async function extractTransactionsFromPage(
 
     // Move to the next page if there is one
     const advanced = await goToNextPage(page);
+    assertNotCheckpoint(page, "during transactions pagination");
     if (!advanced) {
       break;
     }

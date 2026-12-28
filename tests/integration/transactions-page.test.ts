@@ -283,4 +283,27 @@ describe("APX transactions-page extraction", () => {
         platformData: { isRefund: true },
       });
   }, 20000);
+
+  it("aborts with a human-verification error when the transactions page redirects to a checkpoint", async () => {
+    if (!browser) return;
+
+    await page.route("**/cpe/yourpayments/transactions**", async (route) => {
+      await route.fulfill({
+        status: 302,
+        headers: {
+          location: "https://www.amazon.com/checkpoint/continue?token=test",
+        },
+      });
+    });
+    await page.route("**/checkpoint/**", async (route) => {
+      await route.fulfill({
+        contentType: "text/html; charset=utf-8",
+        body: "<html><body><h1>Verify your identity</h1></body></html>",
+      });
+    });
+
+    await expect(
+      extractTransactionsFromPage(page, "us", { maxScrolls: 1 }),
+    ).rejects.toThrow("human verification (checkpoint)");
+  });
 });
