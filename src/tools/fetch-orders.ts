@@ -151,6 +151,18 @@ function dateValue(date: Date): number {
 const BUSINESS_HYDRATION_TIMEOUT_MS = 10000;
 const BUSINESS_DEFAULT_PAGE_SIZE = 10;
 const INITIAL_ORDER_LIST_READY_SELECTOR = `${ORDER_CARD_READY_SELECTOR}, .abnav-accountfor, select#timeFilterDropdown, select[name="selectedB2BGroupKey"], #signInSubmit, #ap_email`;
+const AMAZON_CHECKPOINT_RE = /\/checkpoint(?:\/|$|\?)|validateCaptcha/i;
+
+function isAmazonCheckpointUrl(url: string | null | undefined): boolean {
+  return Boolean(url && AMAZON_CHECKPOINT_RE.test(url));
+}
+
+function checkpointError(detail: string): string {
+  return (
+    `Amazon requested human verification (checkpoint) ${detail}. ` +
+    "Complete it manually in the browser and retry; no further requests were attempted."
+  );
+}
 
 function hasValidDate(header: OrderHeader): boolean {
   return Boolean(header.date && !Number.isNaN(header.date.getTime()));
@@ -304,6 +316,10 @@ export async function fetchOrders(
       const enrichedOrder: EnrichedOrder = { ...header };
 
       const invoiceData = await extractFromInvoice(page, header);
+      if (isAmazonCheckpointUrl(page.url())) {
+        result.errors.push(checkpointError(`while loading order ${orderId}`));
+        return result;
+      }
 
       // Check for error banners (e.g., "We're unable to load your order details")
       const errorBanner = await page
@@ -519,6 +535,7 @@ export async function fetchOrders(
 
     let excludedInvalidDateCount = 0;
     let reachedLimit = false;
+    let humanVerificationRequired = false;
     let isBusinessAccount = false;
     let previousYearOrderIds: string[] = [];
 
@@ -550,6 +567,15 @@ export async function fetchOrders(
           .catch(() => {});
       }
       console.error(`[fetch-orders] Page loaded, URL: ${page.url()}`);
+
+      if (isAmazonCheckpointUrl(page.url())) {
+        result.errors.push(
+          checkpointError(`while loading ${requestedYear} order history`),
+        );
+        appendInvalidDateSummary(result, excludedInvalidDateCount);
+        result.totalFound = result.orders.length;
+        return result;
+      }
 
       console.error(`[fetch-orders] Checking auth...`);
       const authStatus = await plugin.checkAuthStatus(page, region);
@@ -708,6 +734,13 @@ export async function fetchOrders(
             : await goToNextPage(page);
           console.error(`[fetch-orders] Navigated to next: ${navigated}`);
           if (!navigated) break;
+          if (isAmazonCheckpointUrl(page.url())) {
+            result.errors.push(
+              checkpointError(`during pagination for ${requestedYear}`),
+            );
+            humanVerificationRequired = true;
+            break;
+          }
           pageNum++;
         } else if (
           isBusinessAccount &&
@@ -745,6 +778,13 @@ export async function fetchOrders(
       }
 
       if (reachedLimit) break;
+      if (humanVerificationRequired) break;
+    }
+
+    if (humanVerificationRequired) {
+      appendInvalidDateSummary(result, excludedInvalidDateCount);
+      result.totalFound = result.orders.length;
+      return result;
     }
 
     appendInvalidDateSummary(result, excludedInvalidDateCount);
@@ -763,6 +803,13 @@ export async function fetchOrders(
 
       for (let i = 0; i < result.orders.length; i++) {
         const order = result.orders[i];
+
+        if (isAmazonCheckpointUrl(page.url())) {
+          result.errors.push(
+            checkpointError(`before order ${order.id}; stopped remaining orders`),
+          );
+          break;
+        }
 
         // Calculate ETA based on average time per order
         const elapsed = Date.now() - startTime;
@@ -833,6 +880,13 @@ export async function fetchOrders(
               result.orders.length,
             );
             const invoiceData = await extractFromInvoice(page, header);
+            if (isAmazonCheckpointUrl(page.url())) {
+              result.errors.push(
+                checkpointError(`on order ${order.id}; stopped remaining orders`),
+              );
+              humanVerificationRequired = true;
+              break;
+            }
 
             // Merge all invoice data into order (amounts, recipient, payments)
             if (invoiceData.subtotal) order.subtotal = invoiceData.subtotal;

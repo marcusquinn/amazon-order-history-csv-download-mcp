@@ -17,6 +17,7 @@ import { getRegionByCode } from "../regions";
 interface BrowserElement {
   textContent: string | null;
   classList: { contains: (className: string) => boolean };
+  querySelector: (selector: string) => BrowserElement | null;
   querySelectorAll: (selector: string) => ArrayLike<BrowserElement>;
   getAttribute: (name: string) => string | null;
   closest: (selector: string) => BrowserElement | null;
@@ -379,93 +380,91 @@ async function extractStrategy0(
 /**
  * Strategy 1: Extract using data-testid attributes and modern selectors.
  * Updated for 2024+ Amazon transactions page structure.
+ *
+ * Performs the whole DOM read in a single page.evaluate() so growing
+ * infinite-scroll pages stay fast instead of issuing dozens of CDP
+ * round-trips per transaction link.
  */
 async function extractStrategy1(
   page: Page,
   currency: string,
 ): Promise<Transaction[]> {
-  const transactions: Transaction[] = [];
+  interface RawStrategy1Transaction {
+    dateText: string;
+    vendor: string;
+    cardName: string;
+    cardNumber: string;
+    orderIds: string[];
+    fullText: string;
+  }
 
-  // Find transaction links (modern Amazon UI with data-testid)
-  const transactionLinks = await page
-    .locator('[data-testid="transaction-link"]')
-    .all();
-  console.error(
-    `[transactions-page] Strategy 1: Found ${transactionLinks.length} transaction links`,
-  );
+  const rawTransactions: RawStrategy1Transaction[] = await page.evaluate(() => {
+    const browserWindow = globalThis as unknown as BrowserWindow;
+    const links = Array.from(
+      browserWindow.document.querySelectorAll(
+        '[data-testid="transaction-link"]',
+      ),
+    );
+    return links.map((link) => {
+      const dateSpans = Array.from(
+        link.querySelectorAll('span[data-testid="text"]'),
+      ).map((span) => (span.textContent || "").trim());
+      const cardName =
+        (link
+          .querySelector('[data-testid="method-details-name"]')
+          ?.textContent?.trim() || "");
+      const cardNumber =
+        (link
+          .querySelector('[data-testid="method-details-number"]')
+          ?.textContent?.trim() || "");
+      const textBlocks = Array.from(
+        link.querySelectorAll('div[data-testid="text"]'),
+      ).map((div) => (div.textContent || "").trim());
+      const fullText = (link.textContent || "").trim();
 
-  for (const link of transactionLinks) {
-    try {
-      // Extract date - first span[data-testid="text"] in the transaction
-      // Date format: "28 Nov 2025"
-      const dateSpans = await link.locator('span[data-testid="text"]').all();
-      let dateText = "";
-      if (dateSpans.length > 0) {
-        dateText =
-          (await dateSpans[0].textContent({ timeout: 300 }).catch(() => "")) ||
-          "";
+      const orderIdSet = new Set<string>();
+      for (const text of [...textBlocks, fullText]) {
+        const matches = text.match(/[A-Z]?\d{2,3}-\d{7}-\d{7}/g);
+        if (matches) {
+          for (const match of matches) orderIdSet.add(match);
+        }
       }
 
-      const date = parseDate(dateText.trim());
+      return {
+        dateText: dateSpans[0] || "",
+        vendor: dateSpans[2] || "",
+        cardName,
+        cardNumber,
+        orderIds: Array.from(orderIdSet),
+        fullText,
+      };
+    });
+  });
+
+  console.error(
+    `[transactions-page] Strategy 1: Found ${rawTransactions.length} transaction links`,
+  );
+
+  const transactions: Transaction[] = [];
+  for (const raw of rawTransactions) {
+    try {
+      const date = parseDate(raw.dateText);
       if (!date) {
         console.error(
-          `[transactions-page] Could not parse date: "${dateText}"`,
+          `[transactions-page] Could not parse date: "${raw.dateText}"`,
         );
         continue;
       }
 
-      // Extract vendor - usually the third span[data-testid="text"] (after date and dot separator)
-      let vendor = "";
-      if (dateSpans.length >= 3) {
-        vendor =
-          (await dateSpans[2].textContent({ timeout: 300 }).catch(() => "")) ||
-          "";
-      }
-
-      // Extract card info from method-details fields
-      const cardName =
-        (await link
-          .locator('[data-testid="method-details-name"]')
-          .textContent({ timeout: 300 })
-          .catch(() => "")) || "";
-      const cardNumber =
-        (await link
-          .locator('[data-testid="method-details-number"]')
-          .textContent({ timeout: 300 })
-          .catch(() => "")) || "";
       const cardInfo =
-        cardName && cardNumber
-          ? `${cardName} ••••${cardNumber}`
-          : cardName || "";
+        raw.cardName && raw.cardNumber
+          ? `${raw.cardName} ••••${raw.cardNumber}`
+          : raw.cardName;
 
-      // Extract order IDs - look for text containing "Order #"
-      const orderTexts = await link
-        .locator('div[data-testid="text"]')
-        .allTextContents();
-      const orderIds: string[] = [];
-      for (const text of orderTexts) {
-        // Match both standard format (203-1234567-1234567) and digital (D01-1234567-1234567)
-        const matches = text.match(/[D]?\d{3}-\d{7}-\d{7}/g);
-        if (matches) {
-          orderIds.push(...matches);
-        }
-      }
-
-      if (orderIds.length === 0) {
-        // Try getting order ID from the full link text
-        const fullText =
-          (await link.textContent({ timeout: 300 }).catch(() => "")) || "";
-        const fallbackMatches = fullText.match(/[D]?\d{3}-\d{7}-\d{7}/g);
-        if (fallbackMatches) {
-          orderIds.push(...fallbackMatches);
-        }
-      }
-
-      // Extract amount - look for text with currency symbol (bold text)
-      const fullText =
-        (await link.textContent({ timeout: 300 }).catch(() => "")) || "";
       // Match amounts like "-£47.64", "+£93.59", "£1,399.13"
-      const amountMatch = fullText.match(/([+-])?\s*([£$€])\s*([\d,]+\.?\d*)/);
+      const amountMatch = raw.fullText.match(
+        /([+-])?\s*([£$€])\s*([\d,]+\.?\d*)/,
+      );
       let amount = parseRegionMoney("0", currency);
       if (amountMatch) {
         const sign = amountMatch[1] === "+" ? "" : "-";
@@ -474,30 +473,29 @@ async function extractStrategy1(
       }
 
       // Determine if refund based on amount sign or status text
-      const isRefund =
-        fullText.includes("Refunded") ||
-        (amountMatch && amountMatch[1] === "+");
+      const isRefund = Boolean(
+        raw.fullText.includes("Refunded") ||
+          (amountMatch && amountMatch[1] === "+"),
+      );
 
       // Extract status
-      const statusMatch = fullText.match(
+      const statusMatch = raw.fullText.match(
         /\b(Pending|Charged|Refunded|Completed)\b/i,
       );
       const status = statusMatch ? statusMatch[1] : undefined;
 
-      const transaction: Transaction = {
+      transactions.push({
         date,
-        orderIds: [...new Set(orderIds)], // Deduplicate
+        orderIds: raw.orderIds,
         amount,
         cardInfo,
-        vendor: vendor.trim(),
+        vendor: raw.vendor.trim(),
         platformData: {
           source: "transactions-page",
           status,
           isRefund,
         },
-      };
-
-      transactions.push(transaction);
+      });
     } catch (e) {
       console.error(`[transactions-page] Error extracting transaction: ${e}`);
       continue;
@@ -717,37 +715,94 @@ async function goToNextPage(page: Page): Promise<boolean> {
     }
   }
 
-  // Legacy infinite-scroll layout: scroll the last item into view
-  const lastTransaction = page
-    .locator('[data-testid="transaction-link"], .transactions-line-item')
-    .last();
+  // Legacy infinite-scroll layout. Amazon virtualizes the row list, so row
+  // counts can go down as older batches render (for example 131 -> 121) even
+  // though the oldest visible row advanced. Track the last row's identity
+  // instead of only the row count.
+  const transactionRows = page.locator(
+    '[data-testid="transaction-link"], .transactions-line-item',
+  );
+  const beforeCount = await transactionRows.count().catch(() => 0);
+  if (beforeCount > 0) {
+    const lastSignature = async (): Promise<string> => {
+      const text = await transactionRows
+        .last()
+        .textContent({ timeout: 500 })
+        .catch(() => "");
+      return (text || "").replace(/\s+/g, " ").trim();
+    };
+    const beforeLast = await lastSignature();
 
-  const exists = await lastTransaction.count().catch(() => 0);
-  if (exists > 0) {
-    await lastTransaction.scrollIntoViewIfNeeded().catch(() => {});
-    await page.waitForTimeout(500);
-    return true;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const last = transactionRows.last();
+      await last.scrollIntoViewIfNeeded().catch(() => {});
+      await last
+        .evaluate((el) => {
+          const target = el as unknown as {
+            scrollIntoView?: (options?: { block?: string }) => void;
+          };
+          target.scrollIntoView?.({ block: "end" });
+        })
+        .catch(() => {});
+      await page.mouse.wheel(0, 3000).catch(() => {});
+
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        await page.waitForTimeout(200);
+        const afterCount = await transactionRows.count().catch(() => 0);
+        const afterLast = await lastSignature();
+        if (
+          afterCount !== beforeCount ||
+          (afterLast && afterLast !== beforeLast)
+        ) {
+          return true;
+        }
+      }
+    }
   }
 
   return false;
 }
 
 /**
- * Merge transactions, removing duplicates.
+ * Merge transactions, removing duplicates from overlapping virtualized
+ * windows while preserving genuinely identical transactions that appear
+ * together in the same window.
  */
 function mergeTransactions(
   existing: Transaction[],
   newTransactions: Transaction[],
 ): Transaction[] {
-  const seen = new Set<string>();
-  const merged: Transaction[] = [];
+  const keyOf = (t: Transaction): string => {
+    const orderKey = [...t.orderIds].sort().join(",");
+    return `${t.date.toISOString()}-${orderKey}-${t.amount.amount}`;
+  };
 
-  for (const t of [...existing, ...newTransactions]) {
-    // Create unique key from date + orderIds + amount
-    const key = `${t.date.toISOString()}-${t.orderIds.sort().join(",")}-${t.amount.amount}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(t);
+  const merged: Transaction[] = [];
+  const countsByKey = new Map<string, number>();
+  for (const t of existing) {
+    const key = keyOf(t);
+    countsByKey.set(key, (countsByKey.get(key) ?? 0) + 1);
+    merged.push(t);
+  }
+
+  const incomingByKey = new Map<string, Transaction[]>();
+  for (const t of newTransactions) {
+    const key = keyOf(t);
+    const list = incomingByKey.get(key);
+    if (list) {
+      list.push(t);
+    } else {
+      incomingByKey.set(key, [t]);
+    }
+  }
+
+  for (const [key, incoming] of incomingByKey) {
+    const existingCount = countsByKey.get(key) ?? 0;
+    if (incoming.length > existingCount) {
+      const toAdd = incoming.slice(existingCount);
+      merged.push(...toAdd);
+      countsByKey.set(key, existingCount + toAdd.length);
     }
   }
 

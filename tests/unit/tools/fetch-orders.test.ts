@@ -500,4 +500,93 @@ describe("fetchOrders date range orchestration", () => {
     ]);
     expect(result.errors).toEqual([]);
   });
+
+  it("aborts immediately when order history redirects to a human verification checkpoint", async (): Promise<void> => {
+    jest.mocked(page.goto).mockImplementation(async () => {
+      currentUrl = "https://www.amazon.com/checkpoint/continue?token=abc";
+      return null;
+    });
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      year: 2025,
+    });
+
+    expect(getOrderListUrl).toHaveBeenCalledTimes(1);
+    expect(page.goto).toHaveBeenCalledTimes(1);
+    expect(checkAuthStatus).not.toHaveBeenCalled();
+    expect(mockedExtractOrderHeaders).not.toHaveBeenCalled();
+    expect(result.orders).toEqual([]);
+    expect(result.errors).toEqual([
+      expect.stringContaining("human verification (checkpoint)"),
+    ]);
+  });
+
+  it("stops traversing years and skips detail extraction when pagination lands on a checkpoint", async (): Promise<void> => {
+    mockedExtractOrderHeaders.mockResolvedValueOnce([
+      order("111-1111111-1111111", new Date(2025, 4, 1)),
+    ]);
+    mockedHasNextPage.mockResolvedValueOnce(true);
+    mockedGoToNextPage.mockImplementationOnce(async () => {
+      currentUrl = "https://www.amazon.com/checkpoint/continue?token=paged";
+      return true;
+    });
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      startDate: "2024-01-01",
+      endDate: "2025-12-31",
+      includeItems: true,
+    });
+
+    expect(mockedExtractOrderHeaders).toHaveBeenCalledTimes(1);
+    expect(mockedGoToNextPage).toHaveBeenCalledTimes(1);
+    expect(getOrderListUrl).toHaveBeenCalledTimes(1);
+    expect(jest.mocked(extractFromInvoice)).not.toHaveBeenCalled();
+    expect(result.orders.map(({ id }) => id)).toEqual([
+      "111-1111111-1111111",
+    ]);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("during pagination for 2025");
+  });
+
+  it("stops remaining orders when an invoice page redirects to a checkpoint", async (): Promise<void> => {
+    mockedExtractOrderHeaders.mockResolvedValueOnce([
+      order("111-1111111-1111111", new Date(2025, 4, 2)),
+      order("222-2222222-2222222", new Date(2025, 4, 1)),
+    ]);
+    jest.mocked(extractFromInvoice).mockImplementation(async (_page, header) => {
+      currentUrl = "https://www.amazon.com/checkpoint/continue?token=detail";
+      return { orderId: header.orderId } as never;
+    });
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      year: 2025,
+      includeItems: true,
+    });
+
+    expect(jest.mocked(extractFromInvoice)).toHaveBeenCalledTimes(1);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("on order 111-1111111-1111111");
+    expect(result.errors[0]).toContain("stopped remaining orders");
+  });
+
+  it("reports a checkpoint in single-order mode", async (): Promise<void> => {
+    jest.mocked(extractFromInvoice).mockImplementation(async (_page, header) => {
+      currentUrl = "https://www.amazon.com/checkpoint/continue?token=single";
+      return { orderId: header.orderId } as never;
+    });
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      orderId: "111-1111111-1111111",
+    });
+
+    expect(result.orders).toEqual([]);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain(
+      "while loading order 111-1111111-1111111",
+    );
+  });
 });
