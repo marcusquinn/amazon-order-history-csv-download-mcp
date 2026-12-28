@@ -333,7 +333,7 @@ describe("APX transactions-page extraction", () => {
   it("preserves identical transactions across overlapping anchored scroll windows", async () => {
     if (!browser) return;
 
-    const identicalRow = (rowIndex: number) =>
+    const identicalRow = (rowIndex: number): string =>
       strategy1Row(
         "Dec 27, 2026",
         "Amazon.com",
@@ -387,6 +387,95 @@ describe("APX transactions-page extraction", () => {
       { orderId: "111-1111111-1111111", amount: -10 },
     ]);
   });
+
+  it("treats status changes as metadata across overlapping unanchored windows", async () => {
+    if (!browser) return;
+
+    const rows = [
+      strategy1Row(
+        "Dec 27, 2026",
+        "Amazon.com",
+        "Prime Visa •••• 5373",
+        ["111-1111111-1111111"],
+        "-$10.00",
+        "Pending",
+      ),
+      strategy1Row(
+        "Dec 26, 2026",
+        "Amazon.com",
+        "Prime Visa •••• 5373",
+        ["222-2222222-2222222"],
+        "-$20.00",
+        "Charged",
+      ),
+    ];
+    const batches = [
+      rows,
+      [
+        strategy1Row(
+          "Dec 27, 2026",
+          "Amazon.com",
+          "Prime Visa •••• 5373",
+          ["111-1111111-1111111"],
+          "-$10.00",
+          "Charged",
+        ),
+        ...rows.slice(1),
+        strategy1Row(
+          "Dec 25, 2026",
+          "Amazon.com",
+          "Prime Visa •••• 5373",
+          ["333-3333333-3333333"],
+          "-$30.00",
+          "Charged",
+        ),
+      ],
+      [
+        strategy1Row(
+          "Dec 24, 2026",
+          "Amazon.com",
+          "Prime Visa •••• 5373",
+          ["444-4444444-4444444"],
+          "-$40.00",
+          "Charged",
+        ),
+      ],
+    ];
+
+    await page.route("**/cpe/yourpayments/transactions**", async (route) => {
+      const body = `<main id="rows"></main>
+        <script>
+          const batches = ${JSON.stringify(batches)};
+          let batch = 0;
+          const root = document.getElementById("rows");
+          const render = () => { root.innerHTML = batches[batch].join(""); };
+          render();
+          window.addEventListener("wheel", (event) => {
+            event.preventDefault();
+            if (batch < batches.length - 1) {
+              batch += 1;
+              render();
+            }
+          }, { passive: false });
+        </script>`;
+      await route.fulfill({
+        contentType: "text/html; charset=utf-8",
+        body,
+      });
+    });
+
+    const transactions = await extractTransactionsFromPage(page, "us", {
+      maxScrolls: 2,
+    });
+
+    expect(transactions).toHaveLength(3);
+    expect(transactions.map((t) => t.orderIds[0])).toEqual([
+      "111-1111111-1111111",
+      "222-2222222-2222222",
+      "333-3333333-3333333",
+    ]);
+    expect(transactions[0].platformData.status).toBe("Charged");
+  }, 20000);
 
   it("aborts when a client-side redirect lands on a checkpoint during initial render", async () => {
     if (!browser) return;

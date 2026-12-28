@@ -17,6 +17,12 @@ import {
   getAttributeByXPath,
   firstMatchingStrategy,
 } from "../../core/utils/extraction";
+import {
+  AmazonCheckpointError,
+  assertNotCheckpoint,
+  isAmazonCheckpointError,
+  isAmazonCheckpointUrl,
+} from "../checkpoint";
 import { getRegionByCode } from "../regions";
 import { extractItems } from "./items";
 
@@ -732,6 +738,7 @@ export async function extractShipments(
   // If requested, visit each ship-track page to get tracking numbers and carrier info
   if (fetchTrackingNumbers) {
     const detailUrl = page.url(); // Save current URL to return to
+    const checkpointContext = `while loading tracking page for order ${header.orderId || header.id}`;
 
     for (const shipment of shipments) {
       // Skip if no tracking link, but still visit if we need carrier info
@@ -745,6 +752,7 @@ export async function extractShipments(
           waitUntil: "domcontentloaded",
           timeout: 10000,
         });
+        assertNotCheckpoint(page, checkpointContext);
 
         // Wait for tracking info to load
         await page
@@ -755,25 +763,40 @@ export async function extractShipments(
             },
           )
           .catch(() => {});
+        assertNotCheckpoint(page, checkpointContext);
 
         // Extract tracking number and carrier from page
         const trackingInfo = await extractTrackingInfoFromPage(page);
+        assertNotCheckpoint(page, checkpointContext);
         if (trackingInfo.trackingId && !shipment.trackingId) {
           shipment.trackingId = trackingInfo.trackingId;
         }
         if (trackingInfo.carrier && !shipment.carrier) {
           shipment.carrier = trackingInfo.carrier;
         }
-      } catch {
+      } catch (error) {
+        if (
+          isAmazonCheckpointError(error) ||
+          isAmazonCheckpointUrl(page.url())
+        ) {
+          throw isAmazonCheckpointError(error)
+            ? error
+            : new AmazonCheckpointError(checkpointContext);
+        }
         // Continue if tracking page fails
       }
     }
 
-    // Return to detail page
+    // Return to detail page only after confirming no checkpoint was reached.
+    assertNotCheckpoint(page, checkpointContext);
     if (detailUrl && !page.url().includes("order-details")) {
       await page
         .goto(detailUrl, { waitUntil: "domcontentloaded", timeout: 10000 })
         .catch(() => {});
+      assertNotCheckpoint(
+        page,
+        `while restoring detail page for order ${header.orderId || header.id}`,
+      );
     }
   }
 

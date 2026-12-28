@@ -12,6 +12,7 @@ import { Page } from "playwright";
 import { Transaction } from "../../core/types/transaction";
 import { parseMoney, getCurrencySymbol } from "../../core/types/money";
 import { parseDate } from "../../core/utils/date";
+import { assertNotCheckpoint } from "../checkpoint";
 import { getRegionByCode } from "../regions";
 
 interface BrowserElement {
@@ -45,21 +46,11 @@ interface RawApxTransaction {
 const APX_TRANSACTION_SELECTOR =
   ".apx-transactions-line-item-component-container";
 const APX_PAGE_TRANSITION_TIMEOUT_MS = 10000;
-const AMAZON_CHECKPOINT_RE = /\/checkpoint(?:\/|$|\?)|validateCaptcha/i;
 type ScrollAdvanceMode = "pagination" | "scroll";
 type MergeMode = "initial" | ScrollAdvanceMode;
 
 // Stable virtualized-row anchors are kept out of serialized Transaction fields.
 const transactionRowAnchors = new WeakMap<Transaction, string>();
-
-function assertNotCheckpoint(page: Page, context: string): void {
-  if (AMAZON_CHECKPOINT_RE.test(page.url())) {
-    throw new Error(
-      `Amazon requested human verification (checkpoint) ${context}. ` +
-        "Complete it manually in the browser and retry; no further requests were attempted.",
-    );
-  }
-}
 
 /**
  * Parse an amount from the transactions page, trusting the region's currency.
@@ -133,7 +124,14 @@ export async function extractTransactionsFromPage(
     assertNotCheckpoint(page, "before extracting transactions");
 
     // Extract current transactions
-    const pageTransactions = await extractVisibleTransactions(page, currency);
+    let pageTransactions: Transaction[];
+    try {
+      pageTransactions = await extractVisibleTransactions(page, currency);
+    } catch (error) {
+      assertNotCheckpoint(page, "after extracting transactions");
+      throw error;
+    }
+    assertNotCheckpoint(page, "after extracting transactions");
 
     // Merge with existing (overlap-aware)
     allTransactions = mergeTransactions(
@@ -813,26 +811,31 @@ async function goToNextPage(
   const beforeCount = await transactionRows.count().catch(() => 0);
   if (beforeCount > 0) {
     const lastSignature = async (): Promise<string> => {
+      if ((await transactionRows.count().catch(() => 0)) === 0) return "";
       const signature = await transactionRows
         .last()
-        .evaluate((el) => {
-          const node = el as unknown as {
-            textContent?: string | null;
-            outerHTML?: string;
-          };
-          const browserGlobal = globalThis as unknown as {
-            scrollY?: number;
-            document?: {
-              scrollingElement?: { scrollTop?: number } | null;
+        .evaluate(
+          (el): string => {
+            const node = el as unknown as {
+              textContent?: string | null;
+              outerHTML?: string;
             };
-          };
-          return [
-            (node.textContent || "").replace(/\s+/g, " ").trim(),
-            node.outerHTML || "",
-            browserGlobal.scrollY ?? 0,
-            browserGlobal.document?.scrollingElement?.scrollTop ?? 0,
-          ].join("|");
-        })
+            const browserGlobal = globalThis as unknown as {
+              scrollY?: number;
+              document?: {
+                scrollingElement?: { scrollTop?: number } | null;
+              };
+            };
+            return [
+              (node.textContent || "").replace(/\s+/g, " ").trim(),
+              node.outerHTML || "",
+              browserGlobal.scrollY ?? 0,
+              browserGlobal.document?.scrollingElement?.scrollTop ?? 0,
+            ].join("|");
+          },
+          undefined,
+          { timeout: 500 },
+        )
         .catch(() => "");
       if (signature) return signature;
       const text = await transactionRows
@@ -882,6 +885,31 @@ async function goToNextPage(
  * unambiguous even when consecutive rows have identical field values. When no
  * anchors are available, fall back to the longest suffix/prefix identity match.
  */
+function mergeMatchedTransaction(
+  existingTx: Transaction,
+  incomingTx: Transaction,
+  anchor?: string,
+): Transaction {
+  const existingPlatformData = existingTx.platformData ?? {};
+  const incomingPlatformData = incomingTx.platformData ?? {};
+  const platformData: Record<string, unknown> = {
+    ...existingPlatformData,
+    ...incomingPlatformData,
+  };
+  if (
+    incomingPlatformData.status === undefined &&
+    existingPlatformData.status !== undefined
+  ) {
+    platformData.status = existingPlatformData.status;
+  }
+  const merged: Transaction = {
+    ...existingTx,
+    platformData,
+  };
+  if (anchor) transactionRowAnchors.set(merged, anchor);
+  return merged;
+}
+
 function mergeTransactions(
   existing: Transaction[],
   newTransactions: Transaction[],
@@ -899,15 +927,28 @@ function mergeTransactions(
     existingAnchors.every((anchor): anchor is string => Boolean(anchor)) &&
     incomingAnchors.every((anchor): anchor is string => Boolean(anchor))
   ) {
-    const seen = new Set(existingAnchors);
-    const appended: Transaction[] = [];
+    const merged = existing.slice();
+    const existingIndexByAnchor = new Map<string, number>();
+    existingAnchors.forEach((anchor, index) => {
+      if (!existingIndexByAnchor.has(anchor)) {
+        existingIndexByAnchor.set(anchor, index);
+      }
+    });
     for (let i = 0; i < newTransactions.length; i++) {
       const anchor = incomingAnchors[i];
-      if (seen.has(anchor)) continue;
-      seen.add(anchor);
-      appended.push(newTransactions[i]);
+      const matchIndex = existingIndexByAnchor.get(anchor);
+      if (matchIndex !== undefined) {
+        merged[matchIndex] = mergeMatchedTransaction(
+          merged[matchIndex],
+          newTransactions[i],
+          anchor,
+        );
+        continue;
+      }
+      existingIndexByAnchor.set(anchor, merged.length);
+      merged.push(newTransactions[i]);
     }
-    return [...existing, ...appended];
+    return merged;
   }
 
   const identityKey = (t: Transaction): string =>
@@ -918,7 +959,6 @@ function mergeTransactions(
       t.amount.currency,
       t.vendor,
       t.cardInfo,
-      String(t.platformData?.status ?? ""),
       t.platformData?.isRefund ? "1" : "0",
     ].join("|");
 
@@ -935,7 +975,17 @@ function mergeTransactions(
       }
     }
     if (matches) {
-      return [...existing, ...newTransactions.slice(overlap)];
+      const merged = existing.slice();
+      for (let i = 0; i < overlap; i++) {
+        const existingIndex = existing.length - overlap + i;
+        const anchor = existingAnchors[existingIndex];
+        merged[existingIndex] = mergeMatchedTransaction(
+          merged[existingIndex],
+          newTransactions[i],
+          anchor,
+        );
+      }
+      return [...merged, ...newTransactions.slice(overlap)];
     }
   }
   return [...existing, ...newTransactions];

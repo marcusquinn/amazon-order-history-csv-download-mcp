@@ -1,5 +1,6 @@
 import type { Page } from "playwright";
 import type { AmazonPlugin } from "../../../src/amazon/adapter";
+import { AmazonCheckpointError } from "../../../src/amazon/checkpoint";
 import { extractFromInvoice } from "../../../src/amazon/extractors/invoice";
 import {
   extractOrderDetails,
@@ -530,6 +531,181 @@ describe("fetchOrders date range orchestration", () => {
       "111-2026002-0000002",
     ]);
     expect(result.errors).toEqual([]);
+  });
+
+  it("records a checkpoint when order header extraction redirects before returning an empty page", async (): Promise<void> => {
+    mockedExtractOrderHeaders.mockImplementationOnce(async () => {
+      currentUrl = "https://www.amazon.com/checkpoint/continue?token=headers";
+      return [];
+    });
+    const progress = jest.fn();
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      startDate: "2025-01-01",
+      endDate: "2025-12-31",
+      onProgress: progress,
+    });
+
+    expect(result.orders).toEqual([]);
+    expect(result.humanVerificationRequired).toBe(true);
+    expect(result.interrupted).toBe(true);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("human verification (checkpoint)");
+    const messages = progress.mock.calls.map(([message]) => String(message));
+    expect(messages.some((message) => message.includes("Stopped:"))).toBe(
+      true,
+    );
+    expect(messages.some((message) => message.includes("Complete!"))).toBe(
+      false,
+    );
+  });
+
+  it("records a checkpoint during the bounded undated-card retry", async (): Promise<void> => {
+    mockedExtractOrderHeaders
+      .mockResolvedValueOnce([order("undated-1", null)])
+      .mockImplementationOnce(async () => {
+        currentUrl = "https://www.amazon.com/checkpoint/continue?token=retry";
+        return [];
+      });
+
+    const result = await fetchOrders(page, plugin, {
+      region: "de",
+      startDate: "2026-10-01",
+      endDate: "2026-10-31",
+    });
+
+    expect(mockedExtractOrderHeaders).toHaveBeenCalledTimes(2);
+    expect(result.orders).toEqual([]);
+    expect(result.humanVerificationRequired).toBe(true);
+    expect(result.interrupted).toBe(true);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("human verification (checkpoint)");
+  });
+
+  it("reports a checkpoint instead of a generic fetch error when navigation rejects onto a checkpoint", async (): Promise<void> => {
+    jest.mocked(page.goto).mockImplementation(async (url) => {
+      if (String(url).includes("year=2025")) {
+        currentUrl =
+          "https://www.amazon.com/checkpoint/continue?token=outer-catch";
+        throw new Error("Navigation failed");
+      }
+      currentUrl = String(url);
+      return null;
+    });
+    const progress = jest.fn();
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      year: 2025,
+      onProgress: progress,
+    });
+
+    expect(result.orders).toEqual([]);
+    expect(result.humanVerificationRequired).toBe(true);
+    expect(result.interrupted).toBe(true);
+    expect(result.errors.join(" ")).toContain("Fetch error");
+    expect(result.errors.join(" ")).toContain(
+      "human verification (checkpoint)",
+    );
+    const messages = progress.mock.calls.map(([message]) => String(message));
+    expect(messages.some((message) => message.includes("Stopped:"))).toBe(
+      true,
+    );
+  });
+
+  it("records a checkpoint thrown by shipment extraction in single-order mode", async (): Promise<void> => {
+    jest.mocked(extractFromInvoice).mockResolvedValue({
+      orderId: "111-1111111-1111111",
+      items: [
+        {
+          asin: "B000000001",
+          name: "Item",
+          quantity: 1,
+          unitPrice: {
+            amount: 10,
+            currency: "USD",
+            currencySymbol: "$",
+            formatted: "$10.00",
+          },
+        },
+      ],
+    } as never);
+    const extractShipments = jest
+      .fn()
+      .mockRejectedValue(
+        new AmazonCheckpointError("while loading tracking page"),
+      );
+    Object.assign(plugin, { extractShipments });
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      orderId: "111-1111111-1111111",
+      includeShipments: true,
+    });
+
+    expect(extractShipments).toHaveBeenCalledTimes(1);
+    expect(result.humanVerificationRequired).toBe(true);
+    expect(result.interrupted).toBe(true);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain(
+      "while extracting shipments for order 111-1111111-1111111",
+    );
+  });
+
+  it("records a checkpoint thrown by shipment extraction in invoice mode and skips remaining orders", async (): Promise<void> => {
+    mockedExtractOrderHeaders.mockResolvedValueOnce([
+      order("111-1111111-1111111", new Date(2025, 4, 2)),
+      order("222-2222222-2222222", new Date(2025, 4, 1)),
+    ]);
+    jest.mocked(extractFromInvoice).mockResolvedValue({
+      orderId: "111-1111111-1111111",
+      items: [{ name: "Item", quantity: 1 }],
+    } as never);
+    const extractShipments = jest
+      .fn()
+      .mockRejectedValue(new AmazonCheckpointError("while loading tracking"));
+    Object.assign(plugin, { extractShipments });
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      year: 2025,
+      includeShipments: true,
+    });
+
+    expect(jest.mocked(extractFromInvoice)).toHaveBeenCalledTimes(1);
+    expect(extractShipments).toHaveBeenCalledTimes(1);
+    expect(result.humanVerificationRequired).toBe(true);
+    expect(result.interrupted).toBe(true);
+    expect(result.errors[0]).toContain(
+      "while extracting shipments for order 111-1111111-1111111",
+    );
+  });
+
+  it("records a checkpoint thrown by shipment extraction in detail mode and skips remaining orders", async (): Promise<void> => {
+    mockedExtractOrderHeaders.mockResolvedValueOnce([
+      order("111-1111111-1111111", new Date(2025, 4, 2)),
+      order("222-2222222-2222222", new Date(2025, 4, 1)),
+    ]);
+    const extractShipments = jest
+      .fn()
+      .mockRejectedValue(new AmazonCheckpointError("while loading tracking"));
+    const extractItems = jest.fn().mockResolvedValue([]);
+    Object.assign(plugin, { extractShipments, extractItems });
+
+    const result = await fetchOrders(page, plugin, {
+      region: "us",
+      year: 2025,
+      includeShipments: true,
+      useInvoice: false,
+    });
+
+    expect(extractShipments).toHaveBeenCalledTimes(1);
+    expect(result.humanVerificationRequired).toBe(true);
+    expect(result.interrupted).toBe(true);
+    expect(result.errors[0]).toContain(
+      "while extracting shipments for order 111-1111111-1111111",
+    );
   });
 
   it("aborts immediately when order history redirects to a human verification checkpoint", async (): Promise<void> => {

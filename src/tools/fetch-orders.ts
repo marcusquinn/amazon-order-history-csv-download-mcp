@@ -26,6 +26,11 @@ import {
   selectBusinessYearFilter,
   waitForOrderCardsChange,
 } from "../amazon/business";
+import {
+  AmazonCheckpointError,
+  isAmazonCheckpointError,
+  isAmazonCheckpointUrl,
+} from "../amazon/checkpoint";
 import { getRegionByCode } from "../amazon/regions";
 import { selectFallbackItems } from "./item-reconciliation";
 
@@ -155,17 +160,9 @@ function dateValue(date: Date): number {
 const BUSINESS_HYDRATION_TIMEOUT_MS = 10000;
 const BUSINESS_DEFAULT_PAGE_SIZE = 10;
 const INITIAL_ORDER_LIST_READY_SELECTOR = `${ORDER_CARD_READY_SELECTOR}, .abnav-accountfor, select#timeFilterDropdown, select[name="selectedB2BGroupKey"], #signInSubmit, #ap_email`;
-const AMAZON_CHECKPOINT_RE = /\/checkpoint(?:\/|$|\?)|validateCaptcha/i;
-
-function isAmazonCheckpointUrl(url: string | null | undefined): boolean {
-  return Boolean(url && AMAZON_CHECKPOINT_RE.test(url));
-}
 
 function checkpointError(detail: string): string {
-  return (
-    `Amazon requested human verification (checkpoint) ${detail}. ` +
-    "Complete it manually in the browser and retry; no further requests were attempted."
-  );
+  return new AmazonCheckpointError(detail).message;
 }
 
 function recordCheckpoint(result: FetchOrdersResult, detail: string): void {
@@ -173,6 +170,36 @@ function recordCheckpoint(result: FetchOrdersResult, detail: string): void {
   result.interrupted = true;
   if (!result.errors.some((error) => error.includes("human verification"))) {
     result.errors.push(checkpointError(detail));
+  }
+}
+
+interface ShipmentExtractionOutcome {
+  shipments: Shipment[];
+  checkpoint: boolean;
+}
+
+async function extractShipmentsSafely(
+  page: Page,
+  plugin: AmazonPlugin,
+  header: OrderHeader,
+  fetchTrackingNumbers: boolean,
+): Promise<ShipmentExtractionOutcome> {
+  try {
+    const shipments = await plugin.extractShipments(
+      page,
+      header,
+      fetchTrackingNumbers,
+    );
+    return {
+      shipments,
+      checkpoint: isAmazonCheckpointUrl(page.url()),
+    };
+  } catch (error) {
+    return {
+      shipments: [],
+      checkpoint:
+        isAmazonCheckpointError(error) || isAmazonCheckpointUrl(page.url()),
+    };
   }
 }
 
@@ -531,16 +558,20 @@ export async function fetchOrders(
             .catch(() => {});
         }
 
-        const shipments = await plugin
-          .extractShipments(page, header, fetchTrackingNumbers)
-          .catch(() => []);
-        if (isAmazonCheckpointUrl(page.url())) {
+        const shipmentOutcome = await extractShipmentsSafely(
+          page,
+          plugin,
+          header,
+          fetchTrackingNumbers,
+        );
+        if (shipmentOutcome.checkpoint) {
           recordCheckpoint(
             result,
             `while extracting shipments for order ${orderId}; stopped`,
           );
           return result;
         }
+        const shipments = shipmentOutcome.shipments;
         enrichedOrder.shipments = shipments;
         result.shipments = shipments;
         console.error(`[fetch-orders] Found ${shipments.length} shipments`);
@@ -720,6 +751,10 @@ export async function fetchOrders(
         );
 
         let pageHeaders = await extractOrderHeaders(page, region);
+        if (isAmazonCheckpointUrl(page.url())) {
+          recordCheckpoint(result, `during pagination for ${requestedYear}`);
+          break;
+        }
         // On a cold post-login load, order cards can briefly render without
         // hydrated date text; retry once before excluding all cards on the page.
         if (
@@ -730,7 +765,15 @@ export async function fetchOrders(
           await page
             .waitForSelector(ORDER_CARD_READY_SELECTOR, { timeout: 2000 })
             .catch(() => {});
+          if (isAmazonCheckpointUrl(page.url())) {
+            recordCheckpoint(result, `during pagination for ${requestedYear}`);
+            break;
+          }
           const retriedHeaders = await extractOrderHeaders(page, region);
+          if (isAmazonCheckpointUrl(page.url())) {
+            recordCheckpoint(result, `during pagination for ${requestedYear}`);
+            break;
+          }
           if (retriedHeaders.some((header) => hasValidDate(header))) {
             pageHeaders = retriedHeaders;
           }
@@ -1187,16 +1230,20 @@ export async function fetchOrders(
                   { timeout: 1000 },
                 )
                 .catch(() => {});
-              const shipments = await plugin
-                .extractShipments(page, header, fetchTrackingNumbers)
-                .catch(() => []);
-              if (isAmazonCheckpointUrl(page.url())) {
+              const shipmentOutcome = await extractShipmentsSafely(
+                page,
+                plugin,
+                header,
+                fetchTrackingNumbers,
+              );
+              if (shipmentOutcome.checkpoint) {
                 recordCheckpoint(
                   result,
                   `while extracting shipments for order ${order.id}; stopped remaining orders`,
                 );
                 break;
               }
+              const shipments = shipmentOutcome.shipments;
               result.shipments.push(...shipments);
               order.shipments = shipments;
             }
@@ -1273,6 +1320,7 @@ export async function fetchOrders(
 
             // Run extractions in parallel for speed
             const extractionPromises: Promise<void>[] = [];
+            let shipmentCheckpoint = false;
 
             // Order details extraction
             extractionPromises.push(
@@ -1303,13 +1351,19 @@ export async function fetchOrders(
             // Shipments extraction
             if (includeShipments) {
               extractionPromises.push(
-                plugin
-                  .extractShipments(page, header, fetchTrackingNumbers)
-                  .then((shipments) => {
-                    result.shipments.push(...shipments);
-                    order.shipments = shipments;
-                  })
-                  .catch(() => {}),
+                extractShipmentsSafely(
+                  page,
+                  plugin,
+                  header,
+                  fetchTrackingNumbers,
+                ).then((outcome) => {
+                  if (outcome.checkpoint) {
+                    shipmentCheckpoint = true;
+                    return;
+                  }
+                  result.shipments.push(...outcome.shipments);
+                  order.shipments = outcome.shipments;
+                }),
               );
             }
 
@@ -1327,6 +1381,13 @@ export async function fetchOrders(
 
             // Wait for all extractions to complete
             await Promise.all(extractionPromises);
+            if (shipmentCheckpoint) {
+              recordCheckpoint(
+                result,
+                `while extracting shipments for order ${order.id}; stopped remaining orders`,
+              );
+              break;
+            }
             if (isAmazonCheckpointUrl(page.url())) {
               recordCheckpoint(
                 result,
@@ -1371,6 +1432,16 @@ export async function fetchOrders(
     }
     return result;
   } catch (error) {
+    if (isAmazonCheckpointError(error) || isAmazonCheckpointUrl(page.url())) {
+      result.errors.push(`Fetch error: ${error}`);
+      recordCheckpoint(result, "during fetch; stopped");
+      onProgress?.(
+        "Stopped: Amazon requested human verification (checkpoint); retry after clearing it.",
+        result.orders.length,
+        result.orders.length,
+      );
+      return result;
+    }
     result.errors.push(`Fetch error: ${error}`);
     result.interrupted = true;
     return result;

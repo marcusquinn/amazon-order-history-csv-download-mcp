@@ -865,8 +865,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               type: "text",
               text: JSON.stringify(
                 {
-                  status:
-                    incomplete || result.errors.length > 0 ? "error" : "success",
+                  status: incomplete ? "error" : "success",
                   // Echo input parameters for debugging
                   params: {
                     region,
