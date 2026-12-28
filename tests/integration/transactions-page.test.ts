@@ -34,8 +34,11 @@ function strategy1Row(
   orderIds: string[],
   amount: string,
   status = "Charged",
+  rowIndex?: number,
 ): string {
-  return `<a data-testid="transaction-link" href="#">
+  const rowIndexAttr =
+    typeof rowIndex === "number" ? ` data-row-index="${rowIndex}"` : "";
+  return `<a data-testid="transaction-link" href="#"${rowIndexAttr}>
     <span data-testid="text">${date}</span>
     <span data-testid="text">·</span>
     <span data-testid="text">${vendor}</span>
@@ -165,6 +168,8 @@ describe("APX transactions-page extraction", () => {
           "Prime Visa •••• 5373",
           ["111-1111111-1111111"],
           "-$10.00",
+          "Charged",
+          0,
         ),
         strategy1Row(
           "Dec 26, 2026",
@@ -172,6 +177,8 @@ describe("APX transactions-page extraction", () => {
           "Chase Sapphire Preferred •••• 0186",
           ["D01-7948686-6169826"],
           "-$14.95",
+          "Charged",
+          1,
         ),
       ],
       [
@@ -181,6 +188,8 @@ describe("APX transactions-page extraction", () => {
           "Prime Visa •••• 5373",
           ["222-2222222-2222222"],
           "-$20.00",
+          "Charged",
+          2,
         ),
         strategy1Row(
           "Dec 24, 2026",
@@ -189,6 +198,7 @@ describe("APX transactions-page extraction", () => {
           ["333-3333333-3333333"],
           "+$5.00",
           "Refunded",
+          3,
         ),
       ],
       [
@@ -198,6 +208,8 @@ describe("APX transactions-page extraction", () => {
           "Prime Visa •••• 5373",
           ["444-4444444-4444444"],
           "-$30.00",
+          "Charged",
+          4,
         ),
         strategy1Row(
           "Dec 22, 2026",
@@ -205,6 +217,8 @@ describe("APX transactions-page extraction", () => {
           "Prime Visa •••• 5373",
           ["555-5555555-5555555"],
           "-$40.00",
+          "Charged",
+          5,
         ),
       ],
       [
@@ -214,6 +228,8 @@ describe("APX transactions-page extraction", () => {
           "Prime Visa •••• 5373",
           ["666-6666666-6666666"],
           "-$50.00",
+          "Charged",
+          6,
         ),
         strategy1Row(
           "Dec 20, 2026",
@@ -221,6 +237,8 @@ describe("APX transactions-page extraction", () => {
           "Prime Visa •••• 5373",
           ["777-7777777-7777777"],
           "-$60.00",
+          "Charged",
+          7,
         ),
       ],
       [
@@ -230,6 +248,8 @@ describe("APX transactions-page extraction", () => {
           "Prime Visa •••• 5373",
           ["888-8888888-8888888"],
           "-$70.00",
+          "Charged",
+          8,
         ),
         strategy1Row(
           "Dec 18, 2026",
@@ -237,6 +257,8 @@ describe("APX transactions-page extraction", () => {
           "Prime Visa •••• 5373",
           ["999-9999999-9999999"],
           "-$80.00",
+          "Charged",
+          9,
         ),
       ],
     ];
@@ -249,12 +271,13 @@ describe("APX transactions-page extraction", () => {
           const root = document.getElementById("rows");
           const render = () => { root.innerHTML = batches[batch].join(""); };
           render();
-          setInterval(() => {
+          window.addEventListener("wheel", (event) => {
+            event.preventDefault();
             if (batch < batches.length - 1) {
               batch += 1;
               render();
             }
-          }, 1500);
+          }, { passive: false });
         </script>`;
       await route.fulfill({
         contentType: "text/html; charset=utf-8",
@@ -293,6 +316,91 @@ describe("APX transactions-page extraction", () => {
         headers: {
           location: "https://www.amazon.com/checkpoint/continue?token=test",
         },
+      });
+    });
+    await page.route("**/checkpoint/**", async (route) => {
+      await route.fulfill({
+        contentType: "text/html; charset=utf-8",
+        body: "<html><body><h1>Verify your identity</h1></body></html>",
+      });
+    });
+
+    await expect(
+      extractTransactionsFromPage(page, "us", { maxScrolls: 1 }),
+    ).rejects.toThrow("human verification (checkpoint)");
+  });
+
+  it("preserves identical transactions across overlapping anchored scroll windows", async () => {
+    if (!browser) return;
+
+    const identicalRow = (rowIndex: number) =>
+      strategy1Row(
+        "Dec 27, 2026",
+        "Amazon.com",
+        "Prime Visa •••• 5373",
+        ["111-1111111-1111111"],
+        "-$10.00",
+        "Charged",
+        rowIndex,
+      );
+    const batches = [
+      [identicalRow(0), identicalRow(1)],
+      [identicalRow(1), identicalRow(2)],
+      [identicalRow(2)],
+    ];
+
+    await page.route("**/cpe/yourpayments/transactions**", async (route) => {
+      const body = `<main id="rows"></main>
+        <script>
+          const batches = ${JSON.stringify(batches)};
+          let batch = 0;
+          const root = document.getElementById("rows");
+          const render = () => { root.innerHTML = batches[batch].join(""); };
+          render();
+          window.addEventListener("wheel", (event) => {
+            event.preventDefault();
+            if (batch < batches.length - 1) {
+              batch += 1;
+              render();
+            }
+          }, { passive: false });
+        </script>`;
+      await route.fulfill({
+        contentType: "text/html; charset=utf-8",
+        body,
+      });
+    });
+
+    const transactions = await extractTransactionsFromPage(page, "us", {
+      maxScrolls: 2,
+    });
+
+    expect(transactions).toHaveLength(3);
+    expect(
+      transactions.map((t) => ({
+        orderId: t.orderIds[0],
+        amount: t.amount.amount,
+      })),
+    ).toEqual([
+      { orderId: "111-1111111-1111111", amount: -10 },
+      { orderId: "111-1111111-1111111", amount: -10 },
+      { orderId: "111-1111111-1111111", amount: -10 },
+    ]);
+  });
+
+  it("aborts when a client-side redirect lands on a checkpoint during initial render", async () => {
+    if (!browser) return;
+
+    await page.route("**/cpe/yourpayments/transactions**", async (route) => {
+      await route.fulfill({
+        contentType: "text/html; charset=utf-8",
+        body: `<main>${strategy1Row(
+          "Dec 27, 2026",
+          "Amazon.com",
+          "Prime Visa •••• 5373",
+          ["111-1111111-1111111"],
+          "-$10.00",
+        )}<script>setTimeout(() => { location.href = "/checkpoint/continue?token=client"; }, 100);</script></main>`,
       });
     });
     await page.route("**/checkpoint/**", async (route) => {

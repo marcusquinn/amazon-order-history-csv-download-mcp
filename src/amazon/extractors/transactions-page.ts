@@ -21,6 +21,7 @@ interface BrowserElement {
   querySelectorAll: (selector: string) => ArrayLike<BrowserElement>;
   getAttribute: (name: string) => string | null;
   closest: (selector: string) => BrowserElement | null;
+  parentElement?: BrowserElement | null;
 }
 
 interface BrowserDocument {
@@ -38,12 +39,18 @@ interface RawApxTransaction {
   orderIds: string[];
   vendor: string;
   status: string;
+  rowAnchor?: string;
 }
 
 const APX_TRANSACTION_SELECTOR =
   ".apx-transactions-line-item-component-container";
 const APX_PAGE_TRANSITION_TIMEOUT_MS = 10000;
 const AMAZON_CHECKPOINT_RE = /\/checkpoint(?:\/|$|\?)|validateCaptcha/i;
+type ScrollAdvanceMode = "pagination" | "scroll";
+type MergeMode = "initial" | ScrollAdvanceMode;
+
+// Stable virtualized-row anchors are kept out of serialized Transaction fields.
+const transactionRowAnchors = new WeakMap<Transaction, string>();
 
 function assertNotCheckpoint(page: Page, context: string): void {
   if (AMAZON_CHECKPOINT_RE.test(page.url())) {
@@ -107,24 +114,33 @@ export async function extractTransactionsFromPage(
       { timeout: 10000 },
     )
     .catch(() => {});
+  assertNotCheckpoint(page, "while loading the transactions page");
 
   // Give initial content time to render
   await page.waitForTimeout(1000);
+  assertNotCheckpoint(page, "while loading the transactions page");
 
   let allTransactions: Transaction[] = [];
   let pageCount = 0;
   let previousCount = 0;
   let stableCount = 0;
+  let nextMergeMode: MergeMode = "initial";
 
   // The transactions page is paginated (Previous/Next page buttons).
   // Walk pages until there's no enabled Next button, we pass the start date,
   // or we hit the page limit (reuses maxScrolls as a page cap).
   while (pageCount < maxScrolls) {
+    assertNotCheckpoint(page, "before extracting transactions");
+
     // Extract current transactions
     const pageTransactions = await extractVisibleTransactions(page, currency);
 
-    // Merge with existing (deduplicate)
-    allTransactions = mergeTransactions(allTransactions, pageTransactions);
+    // Merge with existing (overlap-aware)
+    allTransactions = mergeTransactions(
+      allTransactions,
+      pageTransactions,
+      nextMergeMode,
+    );
 
     onProgress?.(
       `Found ${allTransactions.length} transactions...`,
@@ -165,6 +181,7 @@ export async function extractTransactionsFromPage(
     if (!advanced) {
       break;
     }
+    nextMergeMode = advanced;
     pageCount++;
   }
 
@@ -288,6 +305,30 @@ async function extractStrategyApx(
     };
 
     const browserWindow = globalThis as unknown as BrowserWindow;
+    const getRowAnchor = (el: BrowserElement): string | undefined => {
+      let node: BrowserElement | null | undefined = el;
+      for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
+        for (const attr of [
+          "data-row-index",
+          "data-index",
+          "aria-rowindex",
+          "aria-posinset",
+        ]) {
+          const raw = node.getAttribute(attr);
+          if (raw && /^\d+$/.test(raw.trim())) return `idx:${raw.trim()}`;
+        }
+        const style = node.getAttribute("style") || "";
+        const translateY = /translateY\(\s*(-?[\d.]+)px/i.exec(style);
+        if (translateY) return `y:${Math.round(Number(translateY[1]))}`;
+        const translate3d = /translate3d\(\s*-?[\d.]+px\s*,\s*(-?[\d.]+)px/i.exec(
+          style,
+        );
+        if (translate3d) return `y:${Math.round(Number(translate3d[1]))}`;
+        const top = /(?:^|;)\s*top\s*:\s*(-?[\d.]+)px/i.exec(style);
+        if (top) return `y:${Math.round(Number(top[1]))}`;
+      }
+      return undefined;
+    };
     const nodes = Array.from(
       browserWindow.document.querySelectorAll(
         ".apx-transaction-date-container, .apx-transactions-line-item-component-container",
@@ -305,6 +346,7 @@ async function extractStrategyApx(
       results.push({
         dateText: currentDate,
         orderIds: getOrderIds(node),
+        rowAnchor: getRowAnchor(node),
         ...getTransactionFields(node),
       });
     }
@@ -322,7 +364,7 @@ async function extractStrategyApx(
       continue;
     }
 
-    transactions.push({
+    const transaction: Transaction = {
       date,
       orderIds: [...new Set(raw.orderIds)],
       amount: parseRegionMoney(raw.amountText || "0", currency),
@@ -333,7 +375,9 @@ async function extractStrategyApx(
         status: raw.status || undefined,
         isRefund: raw.amountText.trim().startsWith("+"),
       },
-    });
+    };
+    if (raw.rowAnchor) transactionRowAnchors.set(transaction, raw.rowAnchor);
+    transactions.push(transaction);
   }
 
   console.error(
@@ -408,10 +452,35 @@ async function extractStrategy1(
     cardNumber: string;
     orderIds: string[];
     fullText: string;
+    rowAnchor?: string;
   }
 
   const rawTransactions: RawStrategy1Transaction[] = await page.evaluate(() => {
     const browserWindow = globalThis as unknown as BrowserWindow;
+    const getRowAnchor = (el: BrowserElement): string | undefined => {
+      let node: BrowserElement | null | undefined = el;
+      for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
+        for (const attr of [
+          "data-row-index",
+          "data-index",
+          "aria-rowindex",
+          "aria-posinset",
+        ]) {
+          const raw = node.getAttribute(attr);
+          if (raw && /^\d+$/.test(raw.trim())) return `idx:${raw.trim()}`;
+        }
+        const style = node.getAttribute("style") || "";
+        const translateY = /translateY\(\s*(-?[\d.]+)px/i.exec(style);
+        if (translateY) return `y:${Math.round(Number(translateY[1]))}`;
+        const translate3d = /translate3d\(\s*-?[\d.]+px\s*,\s*(-?[\d.]+)px/i.exec(
+          style,
+        );
+        if (translate3d) return `y:${Math.round(Number(translate3d[1]))}`;
+        const top = /(?:^|;)\s*top\s*:\s*(-?[\d.]+)px/i.exec(style);
+        if (top) return `y:${Math.round(Number(top[1]))}`;
+      }
+      return undefined;
+    };
     const links = Array.from(
       browserWindow.document.querySelectorAll(
         '[data-testid="transaction-link"]',
@@ -449,6 +518,7 @@ async function extractStrategy1(
         cardNumber,
         orderIds: Array.from(orderIdSet),
         fullText,
+        rowAnchor: getRowAnchor(link),
       };
     });
   });
@@ -508,6 +578,10 @@ async function extractStrategy1(
           isRefund,
         },
       });
+      const added = transactions[transactions.length - 1];
+      if (raw.rowAnchor) {
+        transactionRowAnchors.set(added, raw.rowAnchor);
+      }
     } catch (e) {
       console.error(`[transactions-page] Error extracting transaction: ${e}`);
       continue;
@@ -694,7 +768,9 @@ function parseTransactionText(
  * (disabled buttons have no such input / carry the disabled attribute).
  * Falls back to scrolling for legacy infinite-scroll layouts.
  */
-async function goToNextPage(page: Page): Promise<boolean> {
+async function goToNextPage(
+  page: Page,
+): Promise<ScrollAdvanceMode | false> {
   const nextButton = page.locator(
     'input[name*="DefaultNextPageNavigationEvent"]:not([disabled])',
   );
@@ -721,7 +797,7 @@ async function goToNextPage(page: Page): Promise<boolean> {
         { rows: previousRows, selector: APX_TRANSACTION_SELECTOR },
         { timeout: APX_PAGE_TRANSITION_TIMEOUT_MS },
       );
-      return true;
+      return "pagination";
     } catch {
       return false;
     }
@@ -737,6 +813,28 @@ async function goToNextPage(page: Page): Promise<boolean> {
   const beforeCount = await transactionRows.count().catch(() => 0);
   if (beforeCount > 0) {
     const lastSignature = async (): Promise<string> => {
+      const signature = await transactionRows
+        .last()
+        .evaluate((el) => {
+          const node = el as unknown as {
+            textContent?: string | null;
+            outerHTML?: string;
+          };
+          const browserGlobal = globalThis as unknown as {
+            scrollY?: number;
+            document?: {
+              scrollingElement?: { scrollTop?: number } | null;
+            };
+          };
+          return [
+            (node.textContent || "").replace(/\s+/g, " ").trim(),
+            node.outerHTML || "",
+            browserGlobal.scrollY ?? 0,
+            browserGlobal.document?.scrollingElement?.scrollTop ?? 0,
+          ].join("|");
+        })
+        .catch(() => "");
+      if (signature) return signature;
       const text = await transactionRows
         .last()
         .textContent({ timeout: 500 })
@@ -767,7 +865,7 @@ async function goToNextPage(page: Page): Promise<boolean> {
           afterCount !== beforeCount ||
           (afterLast && afterLast !== beforeLast)
         ) {
-          return true;
+          return "scroll";
         }
       }
     }
@@ -777,46 +875,68 @@ async function goToNextPage(page: Page): Promise<boolean> {
 }
 
 /**
- * Merge transactions, removing duplicates from overlapping virtualized
- * windows while preserving genuinely identical transactions that appear
- * together in the same window.
+ * Merge transactions, removing overlapping virtualized windows while preserving
+ * genuinely identical transactions that appear together in the same window.
+ *
+ * Stable DOM row anchors (virtual index / translate position) make overlaps
+ * unambiguous even when consecutive rows have identical field values. When no
+ * anchors are available, fall back to the longest suffix/prefix identity match.
  */
 function mergeTransactions(
   existing: Transaction[],
   newTransactions: Transaction[],
+  mode: MergeMode = "scroll",
 ): Transaction[] {
-  const keyOf = (t: Transaction): string => {
-    const orderKey = [...t.orderIds].sort().join(",");
-    return `${t.date.toISOString()}-${orderKey}-${t.amount.amount}`;
-  };
+  if (newTransactions.length === 0) return existing;
+  if (existing.length === 0) return [...newTransactions];
+  if (mode === "pagination") return [...existing, ...newTransactions];
 
-  const merged: Transaction[] = [];
-  const countsByKey = new Map<string, number>();
-  for (const t of existing) {
-    const key = keyOf(t);
-    countsByKey.set(key, (countsByKey.get(key) ?? 0) + 1);
-    merged.push(t);
+  const existingAnchors = existing.map((t) => transactionRowAnchors.get(t));
+  const incomingAnchors = newTransactions.map((t) =>
+    transactionRowAnchors.get(t),
+  );
+  if (
+    existingAnchors.every((anchor): anchor is string => Boolean(anchor)) &&
+    incomingAnchors.every((anchor): anchor is string => Boolean(anchor))
+  ) {
+    const seen = new Set(existingAnchors);
+    const appended: Transaction[] = [];
+    for (let i = 0; i < newTransactions.length; i++) {
+      const anchor = incomingAnchors[i];
+      if (seen.has(anchor)) continue;
+      seen.add(anchor);
+      appended.push(newTransactions[i]);
+    }
+    return [...existing, ...appended];
   }
 
-  const incomingByKey = new Map<string, Transaction[]>();
-  for (const t of newTransactions) {
-    const key = keyOf(t);
-    const list = incomingByKey.get(key);
-    if (list) {
-      list.push(t);
-    } else {
-      incomingByKey.set(key, [t]);
+  const identityKey = (t: Transaction): string =>
+    [
+      t.date.toISOString(),
+      [...t.orderIds].sort().join(","),
+      t.amount.amount,
+      t.amount.currency,
+      t.vendor,
+      t.cardInfo,
+      String(t.platformData?.status ?? ""),
+      t.platformData?.isRefund ? "1" : "0",
+    ].join("|");
+
+  const maxOverlap = Math.min(existing.length, newTransactions.length);
+  for (let overlap = maxOverlap; overlap >= 1; overlap--) {
+    let matches = true;
+    for (let i = 0; i < overlap; i++) {
+      if (
+        identityKey(existing[existing.length - overlap + i]) !==
+        identityKey(newTransactions[i])
+      ) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      return [...existing, ...newTransactions.slice(overlap)];
     }
   }
-
-  for (const [key, incoming] of incomingByKey) {
-    const existingCount = countsByKey.get(key) ?? 0;
-    if (incoming.length > existingCount) {
-      const toAdd = incoming.slice(existingCount);
-      merged.push(...toAdd);
-      countsByKey.set(key, existingCount + toAdd.length);
-    }
-  }
-
-  return merged;
+  return [...existing, ...newTransactions];
 }

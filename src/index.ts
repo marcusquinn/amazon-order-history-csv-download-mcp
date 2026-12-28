@@ -36,6 +36,7 @@ import {
   isValidAmazonOrderId,
   resolveItemCount,
 } from "./tools";
+import type { FetchOrdersResult } from "./tools/fetch-orders";
 import { extractTransactionsFromPage } from "./amazon/extractors/transactions-page";
 import {
   extractGiftCardData,
@@ -773,6 +774,52 @@ async function handleInvoiceDownload(
   };
 }
 
+function isFetchInterrupted(fetchResult: FetchOrdersResult): boolean {
+  return (
+    fetchResult.interrupted ||
+    fetchResult.humanVerificationRequired ||
+    (fetchResult.errors ?? []).some((error) =>
+      /human verification \(checkpoint\)|pagination stopped early/i.test(error),
+    )
+  );
+}
+
+function incompleteFetchExportResponse(
+  params: Record<string, unknown>,
+  outputPath: string,
+  fetchResult: FetchOrdersResult,
+  counts: Record<string, number> = {},
+) {
+  const reason = fetchResult.humanVerificationRequired
+    ? "Amazon requested human verification (checkpoint)"
+    : "the fetch was interrupted";
+  const interrupted = fetchResult.interrupted || isFetchInterrupted(fetchResult);
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(
+          {
+            status: "error",
+            params,
+            filePath: outputPath,
+            rowCount: 0,
+            written: false,
+            error: `Export aborted: ${reason}. Existing file was not modified.`,
+            fetchErrors: fetchResult.errors,
+            interrupted,
+            humanVerificationRequired: fetchResult.humanVerificationRequired,
+            ...counts,
+          },
+          null,
+          2,
+        ),
+      },
+    ],
+    isError: true,
+  };
+}
+
 // Handle list tools request
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   return { tools };
@@ -810,13 +857,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           },
         });
 
+        const incomplete =
+          result.interrupted || result.humanVerificationRequired;
         return {
           content: [
             {
               type: "text",
               text: JSON.stringify(
                 {
-                  status: "success",
+                  status:
+                    incomplete || result.errors.length > 0 ? "error" : "success",
                   // Echo input parameters for debugging
                   params: {
                     region,
@@ -828,6 +878,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                     fetchTrackingNumbers: args?.fetch_tracking_numbers,
                     maxOrders: args?.max_orders,
                   },
+                  interrupted: result.interrupted,
+                  humanVerificationRequired: result.humanVerificationRequired,
+                  completed: !incomplete,
                   totalOrders: result.totalFound,
                   orders: result.orders.map((o) => ({
                     id: o.id,
@@ -922,7 +975,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               type: "text",
               text: JSON.stringify(
                 {
-                  status: result.errors.length > 0 ? "error" : "success",
+                  status:
+                    result.errors.length > 0 ||
+                    result.interrupted ||
+                    result.humanVerificationRequired
+                      ? "error"
+                      : "success",
                   params: {
                     orderId,
                     region,
@@ -930,6 +988,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                     fetchTrackingNumbers,
                     includeTransactions,
                   },
+                  interrupted: result.interrupted,
+                  humanVerificationRequired: result.humanVerificationRequired,
                   order: order
                     ? {
                         id: order.id,
@@ -1008,6 +1068,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           includeShipments: false,
           maxOrders,
         });
+        if (isFetchInterrupted(fetchResult)) {
+          return incompleteFetchExportResponse(
+            { region, year, startDate, endDate, maxOrders, outputPath },
+            outputPath,
+            fetchResult,
+            { orderCount: fetchResult.orders.length },
+          );
+        }
 
         // Calculate time estimate for informational purposes
         const timeEstimate = estimateExtractionTime(fetchResult.orders.length, {
@@ -1099,6 +1167,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           includeShipments: false,
           maxOrders,
         });
+        if (isFetchInterrupted(fetchResult)) {
+          return incompleteFetchExportResponse(
+            { region, year, startDate, endDate, maxOrders, outputPath },
+            outputPath,
+            fetchResult,
+            {
+              orderCount: fetchResult.orders.length,
+              itemCount: fetchResult.items.length,
+            },
+          );
+        }
 
         // Calculate actual time estimate based on orders found
         const timeEstimate = estimateExtractionTime(fetchResult.orders.length, {
@@ -1178,6 +1257,25 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           fetchTrackingNumbers: fetchTrackingNumbers ?? false,
           maxOrders,
         });
+        if (isFetchInterrupted(fetchResult)) {
+          return incompleteFetchExportResponse(
+            {
+              region,
+              year,
+              startDate,
+              endDate,
+              maxOrders,
+              fetchTrackingNumbers,
+              outputPath,
+            },
+            outputPath,
+            fetchResult,
+            {
+              orderCount: fetchResult.orders.length,
+              shipmentCount: fetchResult.shipments.length,
+            },
+          );
+        }
 
         const timeEstimate = estimateExtractionTime(fetchResult.orders.length, {
           includeItems: false,
@@ -1253,6 +1351,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           includeTransactions: true,
           maxOrders,
         });
+        if (isFetchInterrupted(fetchResult)) {
+          return incompleteFetchExportResponse(
+            { region, year, startDate, endDate, maxOrders, outputPath },
+            outputPath,
+            fetchResult,
+            {
+              orderCount: fetchResult.orders.length,
+              transactionCount: fetchResult.transactions.length,
+            },
+          );
+        }
 
         const timeEstimate = estimateExtractionTime(fetchResult.orders.length, {
           includeItems: false,
