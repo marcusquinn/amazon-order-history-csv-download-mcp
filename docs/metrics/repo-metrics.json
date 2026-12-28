@@ -1,7 +1,7 @@
 {
   "schema": "aidevops.repo-metrics.v1",
   "schema_version": 1,
-  "generated_at": "2026-12-23T04:22:14Z",
+  "generated_at": "2026-12-28T13:00:06Z",
   "tool": {
     "name": "aidevops repo-metrics",
     "version": "1.0.0"
@@ -11,39 +11,39 @@
     "slug": "marcusquinn/amazon-order-history-csv-download-mcp"
   },
   "summary": {
-    "source_files": 67,
-    "code": 17900,
-    "comments": 1744,
-    "blanks": 1792,
+    "source_files": 74,
+    "code": 19612,
+    "comments": 1819,
+    "blanks": 1981,
     "languages": 8,
     "dependencies": 484
   },
   "languages": [
     {
       "name": "TypeScript",
-      "files": 38,
-      "code": 9514,
-      "comments": 1646,
-      "blanks": 1385,
-      "percentage": 53.15,
+      "files": 44,
+      "code": 11170,
+      "comments": 1721,
+      "blanks": 1558,
+      "percentage": 56.95,
       "color": "#3178c6"
     },
     {
       "name": "JSON",
-      "files": 5,
-      "code": 6884,
+      "files": 6,
+      "code": 6890,
       "comments": 0,
       "blanks": 0,
-      "percentage": 38.46,
+      "percentage": 35.13,
       "color": "#292929"
     },
     {
       "name": "Markdown",
       "files": 7,
-      "code": 658,
+      "code": 706,
       "comments": 0,
-      "blanks": 264,
-      "percentage": 3.68,
+      "blanks": 280,
+      "percentage": 3.6,
       "color": "#083fa1"
     },
     {
@@ -52,7 +52,7 @@
       "code": 385,
       "comments": 51,
       "blanks": 78,
-      "percentage": 2.15,
+      "percentage": 1.96,
       "color": "#cb171e"
     },
     {
@@ -61,7 +61,7 @@
       "code": 153,
       "comments": 10,
       "blanks": 34,
-      "percentage": 0.85,
+      "percentage": 0.78,
       "color": "#89e051"
     },
     {
@@ -70,16 +70,16 @@
       "code": 139,
       "comments": 1,
       "blanks": 2,
-      "percentage": 0.78,
+      "percentage": 0.71,
       "color": "#e34c26"
     },
     {
       "name": "JavaScript",
       "files": 3,
-      "code": 137,
+      "code": 139,
       "comments": 27,
       "blanks": 21,
-      "percentage": 0.77,
+      "percentage": 0.71,
       "color": "#f1e05a"
     },
     {
@@ -88,7 +88,7 @@
       "code": 30,
       "comments": 9,
       "blanks": 8,
-      "percentage": 0.17,
+      "percentage": 0.15,
       "color": "#384d54"
     }
   ],
